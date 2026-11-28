@@ -2,6 +2,12 @@
 
 Each release's GitHub notes are this file's section whose heading matches the tag. Add the section before tagging.
 
+## v0.8.0 - 2026-11-29
+
+- A linked git worktree now uses its main checkout's memory instead of a project named after the worktree folder. On real data, 6 `soundor-*` slugs from removed peer worktrees held 18 records no session could reach any more. Submodules keep their own memory. Sessions in a worktree switch to the main project's memory once the extension reloads; records already written under a worktree slug stay there until moved by hand.
+- `memory_write` rejects a record over 16 KB (body plus claims), pointing history and logs to event records. On real data, 2 of 390 recent records were larger (53 KB and 20 KB). Only the input of that write is checked.
+- The `concepts` field description now asks for 2-5 reusable keywords and says states without concepts are skipped by duplicate checks and merge hints; 55% of recent records had none.
+
 ## v0.7.1 - 2026-10-13
 
 - Sensitive auto-detection now looks for secret-shaped values instead of words about secrets. Rules are a loose subset of gitleaks: provider token prefixes (`ghp_`, `sk-ant-`, `AKIA`, `xoxb-`, …), private key blocks, credentials in URLs, and `key = <high-entropy value>` assignments. Mentions like "password", "ssh" or "API token" alone no longer hide a record from injection; on real data this flags 12 of 1735 records instead of 199. Credentials written in prose need an explicit `sensitive: true`. Existing flags are recomputed only when a record is overwritten.
