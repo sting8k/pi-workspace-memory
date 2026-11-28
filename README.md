@@ -27,7 +27,7 @@ Project-scoped Markdown memory for the Pi coding agent — durable state, report
 
 - `state` = still-current facts; `event` = append-only reports. Writes are identity-addressed: `memory_write(path="events/foo.md", kind="event")` stores `records/event.foo.md` (legacy `state/`/`events/` paths remain readable).
 - Cross-session updates: when another session (or any external write) changes project memory, the next turn appends a compact `+ ~ −` notice listing changed ids (message-append mode). Append-only, so the system prompt and cached prefix stay byte-identical.
-- No init tool, no git layer: the first `memory_write` creates `records/` and the written record only; reads never create a project directory. Renaming a project folder means moving `projects/<slug>/` by hand.
+- No init tool, no git layer: the first `memory_write` creates `records/` and the written record only; reads never create a project directory. A linked git worktree uses its main checkout's slug, so every worktree of a repo shares one memory (submodules keep their own). Renaming a project folder means moving `projects/<slug>/` by hand.
 
 ## Install
 
@@ -62,7 +62,7 @@ relation.follow_up -> @event.next-investigation
 <!-- /memory:facts -->
 ```
 
-- **Field limits** — a write is rejected when its `summary` exceeds 300 chars or its `description` exceeds 160; longer text belongs in `claims`, `facts`, `notes`, or `content`. Only the input of that write is checked, so already-stored long values stay readable. States hold current truth (overwrite in place); events record milestones, decisions, or results, not per-action logs.
+- **Field limits** — a write is rejected when its `summary` exceeds 300 chars or its `description` exceeds 160, or when the record (body plus claims) exceeds 16 KB; longer text belongs in `claims`, `facts`, `notes`, or `content`, and history belongs in event records. Only the input of that write is checked, so already-stored long values stay readable. States hold current truth (overwrite in place); events record milestones, decisions, or results, not per-action logs.
 - **Overwrite diff** — replacing an existing record returns a compact line diff; fresh creates keep the plain response.
 - **Sensitive** — `sensitive: true` blocks auto-injection; secret-shaped values are flagged with a warning, not rejected. Detection follows gitleaks-style rules (provider token prefixes such as `ghp_`/`sk-ant-`/`AKIA`, private key blocks, credentials in URLs, and `key = <high-entropy value>` assignments); words like "password" or "ssh" alone do not count, so credentials written in prose need an explicit `sensitive: true`. The flag is recomputed on overwrite.
 - **Supersedes** (manual compaction) — `supersedes: ["@a", "@b"]` validates every ID before touching disk, writes the distilled record, then marks each target `supersededBy`. Hiding is derived at read time: a record stays hidden only while its superseder exists, deleting the superseder resurrects it, and writing to a hidden record clears the marker.

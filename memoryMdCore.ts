@@ -46,11 +46,28 @@ function expandPath(p: string): string {
   return p;
 }
 
+// A linked git worktree has a `.git` file pointing at <main>/.git/worktrees/<name>; it shares the main
+// checkout's memory. Submodules (`.git/modules/`) and plain checkouts keep their own directory.
+function mainCheckoutOfWorktree(gitFile: string): string | null {
+  try {
+    if (!fs.statSync(gitFile).isFile()) return null;
+    const match = fs.readFileSync(gitFile, "utf-8").match(/^gitdir:\s*(.+?)\s*$/m);
+    if (!match) return null;
+    const gitDir = path.resolve(path.dirname(gitFile), match[1]);
+    const marker = `${path.sep}.git${path.sep}worktrees${path.sep}`;
+    const index = gitDir.lastIndexOf(marker);
+    return index > 0 ? gitDir.slice(0, index) : null;
+  } catch {
+    return null;
+  }
+}
+
 function findWorkspaceRoot(cwd: string): string {
   let current = path.resolve(cwd);
 
   while (true) {
-    if (fs.existsSync(path.join(current, ".git"))) return current;
+    const gitPath = path.join(current, ".git");
+    if (fs.existsSync(gitPath)) return mainCheckoutOfWorktree(gitPath) ?? current;
     const parent = path.dirname(current);
     if (parent === current) return path.resolve(cwd);
     current = parent;

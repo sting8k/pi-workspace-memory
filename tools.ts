@@ -430,6 +430,7 @@ export function registerMemoryRead(pi: ExtensionAPI, settings: MemoryMdSettings)
 const MAX_SIMILAR_STATE_HINTS = 3;
 const MAX_SUMMARY_CHARS = 300;
 const MAX_DESCRIPTION_CHARS = 160;
+const MAX_RECORD_BYTES = 16 * 1024;
 
 // Length limits apply to the structured input of this write only; stored values on disk are never re-checked.
 function assertFieldLengths(description: string, summary?: string): void {
@@ -473,7 +474,14 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           description: `One-sentence semantic summary for compact reads (max ${MAX_SUMMARY_CHARS} chars)`,
         }),
       ),
-      concepts: Type.Optional(Type.Array(Type.String({ description: "Core concepts captured by this memory" }))),
+      concepts: Type.Optional(
+        Type.Array(
+          Type.String({
+            description:
+              "2-5 reusable topic keywords; states without concepts are skipped by duplicate checks and merge hints",
+          }),
+        ),
+      ),
       claims: Type.Optional(Type.Array(Type.String({ description: "Important conclusions or decisions" }))),
       facts: Type.Optional(
         Type.Record(Type.String(), Type.Any({ description: "Machine-readable scalar/array fact values" })),
@@ -584,6 +592,14 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
 
         const contentValidation = validateMemoryContent(memoryContent);
         if (!contentValidation.valid) throw new Error(contentValidation.error);
+        // Body (facts, notes, raw content) plus claims, which live in frontmatter; input of this write only.
+        const recordBytes = Buffer.byteLength(memoryContent + (claims ?? []).join("\n"), "utf-8");
+        if (recordBytes > MAX_RECORD_BYTES) {
+          throw new Error(
+            `record is ${Math.ceil(recordBytes / 1024)} KB (max ${MAX_RECORD_BYTES / 1024} KB). ` +
+              "Keep current truth in the state and move history or logs into event records.",
+          );
+        }
 
         const legacyPath = resolveMemoryPath(memoryDir, relPath);
         const legacyExists = fs.existsSync(legacyPath);

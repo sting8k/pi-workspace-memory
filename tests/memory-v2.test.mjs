@@ -326,6 +326,26 @@ test("project memory is scoped to the Git root slug", () => {
   }
 });
 
+test("a linked git worktree shares the main checkout's memory; a submodule keeps its own", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const worktree = path.join(root, "My Project-feature");
+    fs.mkdirSync(path.join(worktree, "src"), { recursive: true });
+    fs.writeFileSync(path.join(worktree, ".git"), `gitdir: ${path.join(workspace, ".git", "worktrees", "feature")}\n`);
+    assert.equal(
+      getMemoryDir(settings, path.join(worktree, "src")),
+      path.join(settings.localPath, "projects", "my-project"),
+    );
+
+    const submodule = path.join(workspace, "vendor", "lib");
+    fs.mkdirSync(submodule, { recursive: true });
+    fs.writeFileSync(path.join(submodule, ".git"), "gitdir: ../../.git/modules/lib\n");
+    assert.equal(getMemoryDir(settings, submodule), path.join(settings.localPath, "projects", "lib"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("new writes use identity-addressed records with inferred metadata", () => {
   const { root, workspace, settings } = fixture();
   try {
@@ -1799,6 +1819,16 @@ test("memory_write rejects over-long summary and description but not stored long
       claims: ["x"],
     });
     assert.match(longDescription.content[0].text, /description is 161 chars \(max 160\)/);
+    assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.limits.md")));
+
+    const tooBig = await write({
+      path: "state/limits.md",
+      kind: "state",
+      description: "Limits",
+      claims: ["c".repeat(9000)],
+      facts: { log: "f".repeat(8000) },
+    });
+    assert.match(tooBig.content[0].text, /record is 17 KB \(max 16 KB\).*event records/);
     assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.limits.md")));
 
     // a legacy record with a long stored summary stays readable and can be overwritten without passing summary
