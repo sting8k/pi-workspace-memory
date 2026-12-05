@@ -433,15 +433,19 @@ const MAX_SUMMARY_CHARS = 300;
 const MAX_DESCRIPTION_CHARS = 160;
 const MAX_RECORD_BYTES = 16 * 1024;
 
-// Length limits apply to the structured input of this write only; stored values on disk are never re-checked.
+// The published limits stay 300 and 160; a write may run 10% over them. Limits apply to the structured
+// input of this write only; stored values on disk are never re-checked.
+const LENGTH_TOLERANCE = 1.1;
+
 function assertFieldLengths(description: string, summary?: string): void {
   for (const [field, value, max] of [
     ["description", description, MAX_DESCRIPTION_CHARS],
     ["summary", summary, MAX_SUMMARY_CHARS],
   ] as const) {
-    if (value && value.length > max) {
+    const accepted = Math.floor(max * LENGTH_TOLERANCE);
+    if (value && value.length > accepted) {
       throw new Error(
-        `${field} is ${value.length} chars (max ${max}). Keep it to one short sentence and move longer text to claims, facts, notes, or content.`,
+        `${field} is ${value.length} chars (limit ${max}, up to ${accepted} accepted). Keep it to one short sentence and move longer text to claims, facts, notes, or content.`,
       );
     }
   }

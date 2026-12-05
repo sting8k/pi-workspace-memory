@@ -1569,23 +1569,30 @@ test("memory_write rejects over-long summary and description but not stored long
     const write = (args) => tools.get("memory_write").execute("w", args, signal, () => {}, cwd);
     const memoryDir = getMemoryDir(settings, workspace);
 
-    const longSummary = await write({
-      path: "state/limits.md",
-      kind: "state",
-      description: "Limits",
-      summary: "s".repeat(301),
-    });
-    assert.match(longSummary.content[0].text, /summary is 301 chars \(max 300\).*claims, facts, notes, or content/);
-    assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.limits.md")));
-
-    const longDescription = await write({
-      path: "state/limits.md",
-      kind: "state",
-      description: "d".repeat(161),
-      claims: ["x"],
-    });
-    assert.match(longDescription.content[0].text, /description is 161 chars \(max 160\)/);
-    assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.limits.md")));
+    // The limits are 300 and 160; a write may run 10% over (330, 176) and no further.
+    for (const [field, limit, edge] of [
+      ["summary", 300, 330],
+      ["description", 160, 176],
+    ]) {
+      const args = (length) => ({
+        path: "state/limits.md",
+        kind: "state",
+        description: field === "description" ? "d".repeat(length) : "Limits",
+        summary: field === "summary" ? "s".repeat(length) : undefined,
+        claims: ["x"],
+      });
+      const over = await write(args(edge + 1));
+      assert.match(
+        over.content[0].text,
+        new RegExp(
+          `${field} is ${edge + 1} chars \\(limit ${limit}, up to ${edge} accepted\\).*claims, facts, notes, or content`,
+        ),
+      );
+      assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.limits.md")));
+      assert.notEqual((await write(args(edge))).details?.error, true);
+      assert.ok(fs.existsSync(path.join(memoryDir, "records", "state.limits.md")));
+      fs.rmSync(path.join(memoryDir, "records", "state.limits.md"));
+    }
 
     const tooBig = await write({
       path: "state/limits.md",
@@ -1611,7 +1618,7 @@ test("memory_write rejects over-long summary and description but not stored long
       description: "Legacy updated",
       claims: ["fresh"],
     });
-    assert.doesNotMatch(overwrite.content[0].text, /max 300/);
+    assert.doesNotMatch(overwrite.content[0].text, /limit 300/);
     assert.match(fs.readFileSync(path.join(memoryDir, "records", "state.legacy.md"), "utf-8"), /fresh/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
