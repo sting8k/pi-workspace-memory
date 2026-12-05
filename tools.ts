@@ -274,23 +274,15 @@ function renderMemoryDiffLine(theme: Theme, line: string): string {
   return theme.fg("toolOutput", line);
 }
 
+// The agent's text no longer carries the diff, so the person's expanded view appends it from details.
 function renderMemoryOutput(text: string, diff: MemoryOverwriteDiffSummary | undefined, theme: Theme): string {
-  if (!diff) return theme.fg("toolOutput", text);
-  let inDiff = false;
-  return text
+  const body = theme.fg("toolOutput", text);
+  if (!diff?.text) return body;
+  const rendered = diff.text
     .split("\n")
-    .map((line) => {
-      if (line === "── diff ──") {
-        inDiff = true;
-        return renderMemoryDiffLine(theme, line);
-      }
-      if (inDiff && line === "") {
-        inDiff = false;
-        return theme.fg("toolOutput", line);
-      }
-      return inDiff ? renderMemoryDiffLine(theme, line) : theme.fg("toolOutput", line);
-    })
+    .map((line) => renderMemoryDiffLine(theme, line))
     .join("\n");
+  return `${body}\n\n${rendered}`;
 }
 
 function buildExpandHint(totalLines: number, theme: Theme): string {
@@ -340,7 +332,8 @@ function renderMemoryResult(
     ]
       .filter(Boolean)
       .join("\n");
-    return renderText(summary + buildExpandHint(text.split("\n").length + 1, theme));
+    const shownLines = text.split("\n").length + 1 + (diff?.text ? diff.text.split("\n").length + 1 : 0);
+    return renderText(summary + buildExpandHint(shownLines, theme));
   }
 
   return renderText(
@@ -509,6 +502,35 @@ function assertRecordSize(storedText: string, kept: Array<readonly [string, numb
       "Keep what is current, give each lasting rule its own record, and name the place the rest already lives." +
       keptNote,
   );
+}
+
+const MAX_RECEIPT_NAMES = 5;
+
+/** Names and counts only, and never longer for a bigger record: no values and no claim text. */
+function formatOverwriteReceipt(fields: {
+  replaced: string[];
+  removed: string[];
+  kept: string[];
+  claimsBefore?: number;
+  claimsAfter?: number;
+  removedKeys: Record<string, string[]>;
+}): string {
+  const names = (list: string[]) =>
+    list.length > MAX_RECEIPT_NAMES
+      ? `${list.slice(0, MAX_RECEIPT_NAMES).join(", ")} +${list.length - MAX_RECEIPT_NAMES}`
+      : list.join(", ");
+  const parts: string[] = [];
+  if (fields.replaced.length) parts.push(`replaced ${names(fields.replaced)}`);
+  if (fields.removed.length) parts.push(`removed ${names(fields.removed)}`);
+  if (fields.kept.length) parts.push(`kept ${names(fields.kept)}`);
+  // claims by count, whenever this write touched them: the text itself never goes in the receipt
+  if ([...fields.replaced, ...fields.removed].includes("claims")) {
+    parts.push(`claims ${fields.claimsBefore ?? 0} -> ${fields.claimsAfter ?? 0}`);
+  }
+  for (const [field, keys] of Object.entries(fields.removedKeys)) {
+    if (keys.length) parts.push(`${field} keys gone: ${names(keys)}`);
+  }
+  return parts.length ? parts.join("; ") : "nothing changed";
 }
 
 export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings, onOwnMutation?: OwnMutation): void {
@@ -727,6 +749,16 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           (v) => !Object.keys(v).length,
         );
         const effNotes = effective("notes", notes, stored?.notes, (v) => !v.trim());
+
+        const goneKeys = (
+          storedValue: Record<string, unknown> | undefined,
+          next: Record<string, unknown> | undefined,
+        ) => Object.keys(storedValue ?? {}).filter((key) => !(next && key in next));
+        const removedKeys = {
+          facts: goneKeys(stored?.facts, effFacts),
+          relations: goneKeys(stored?.relations, effRelations),
+        };
+        const claimsBefore = stored ? (existing?.frontmatter.claims?.length ?? 0) : undefined;
 
         const keptBytesOf = (field: string): string =>
           JSON.stringify(
@@ -981,7 +1013,20 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             `Cleared superseded marker (was superseded by @${clearedSuperseder}); record is current again.`,
           );
         }
-        if (overwriteDiff?.text) responseParts.push(overwriteDiff.text);
+        // The agent gets a receipt of what the write changed, not the diff: the diff was a median 4.5 KB
+        // against 1.9 KB sent, and the person still sees it in the expanded view, drawn from details.
+        if (beforeRaw !== undefined) {
+          responseParts.push(
+            formatOverwriteReceipt({
+              replaced: replacedFields,
+              removed: removedFields,
+              kept: keptFields,
+              claimsBefore,
+              claimsAfter: effClaims?.length ?? 0,
+              removedKeys,
+            }),
+          );
+        }
         if (receipts.length) {
           const receiptLines = receipts.map((r) => {
             const parts: string[] = [];

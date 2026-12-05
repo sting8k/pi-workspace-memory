@@ -269,13 +269,13 @@ test("memory_write overwrite diff preserves a terminal-newline change", async ()
 
     assert.equal(result.details.operation, "overwrite");
     assert.equal(result.details.diff.newLines.at(-1), "");
-    assert.match(result.content[0].text, /\n\+ /);
+    assert.match(result.details.diff.text, /\n\+ /);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("memory_write overwrite response includes compact diff and renderer stats", async () => {
+test("an overwrite answers with a receipt, and the person still gets the diff", async () => {
   const { root, workspace, settings } = fixture();
   try {
     const { pi, tools } = fakePi();
@@ -313,22 +313,33 @@ test("memory_write overwrite response includes compact diff and renderer stats",
     const text = result.content[0].text;
     assert.equal(result.details.operation, "overwrite");
     assert.match(text, /^Memory file overwritten: records\/event\.overwrite-diff\.md \(@event\.overwrite-diff\)/);
-    assert.match(text, /── diff ──\n:\d+(?:-\d+)?/);
-    assert.match(text, /- summary: "First summary"/);
-    assert.match(text, /\+ summary: "Second summary"/);
-    assert.equal(result.details.diff.text, text.split("\n\n")[1]);
+    // the agent gets names and counts, no diff and no values
+    assert.doesNotMatch(text, /── diff ──/);
+    assert.doesNotMatch(text, /First summary|second claim/);
+    assert.match(text, /replaced summary, claims/);
+    assert.match(text, /claims 1 -> 1/);
     assert.equal(result.details.diff.additions, result.details.diff.newLines.length);
     assert.equal(result.details.diff.removals, result.details.diff.oldLines.length);
 
+    // the person's view keeps the diff, drawn from details, which the model never sees
     const collapsed = renderToolText(tool.renderResult(result, { expanded: false, isPartial: false }, renderTheme));
     assert.match(collapsed, new RegExp(`\\[success\\]\\+${result.details.diff.additions}\\[/success\\]`));
     assert.match(collapsed, new RegExp(`\\[error\\]-${result.details.diff.removals}\\[/error\\]`));
     assert.match(collapsed, /overwrite/);
-    assert.match(collapsed, new RegExp(`\\(${text.split("\n").length} more lines,`));
 
     const expanded = renderToolText(tool.renderResult(result, { expanded: true, isPartial: false }, renderTheme));
     assert.match(expanded, /\[success\]\+ summary: "Second summary"\[\/success\]/);
     assert.match(expanded, /\[error\]- summary: "First summary"\[\/error\]/);
+
+    // a create has no receipt
+    const created = await tool.execute(
+      "write-create",
+      { path: "events/fresh.md", kind: "event", description: "Fresh", claims: ["c"] },
+      signal,
+      () => {},
+      { cwd: workspace },
+    );
+    assert.doesNotMatch(created.content[0].text, /replaced|kept |nothing changed/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -371,8 +382,8 @@ test("memory_write overwrite diff can use compatible legacy existing markdown", 
       result.content[0].text,
       /^Memory file overwritten: records\/event\.legacy-overwrite\.md \(@event\.legacy-overwrite\)/,
     );
-    assert.match(result.content[0].text, /- # Legacy heading/);
-    assert.match(result.content[0].text, /\+ # Replacement heading/);
+    assert.match(result.details.diff.text, /- # Legacy heading/);
+    assert.match(result.details.diff.text, /\+ # Replacement heading/);
     assert.equal(fs.existsSync(path.join(memoryDir, "records", "event.legacy-overwrite.md")), true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
