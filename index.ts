@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+  absorbOwnWrites,
   buildMemoryContext,
   type CatalogSignature,
   diffCatalogSignatures,
@@ -22,10 +23,11 @@ export default function memoryMdExtension(pi: ExtensionAPI) {
   let settings: MemoryMdSettings = loadSettings();
   let cachedMemoryContext: string | null = null;
   let memoryInjected = false;
-  // Cross-session update detection: catalog signature at the last turn boundary,
-  // plus a flag absorbing this session's own writes so notices stay foreign-only.
+  // Cross-session update detection: catalog signature at the last turn boundary, plus the ids this
+  // session wrote through a memory_* tool. Only those are absorbed, so a change made any other way --
+  // another session, or this session's own direct file edit -- is still reported once.
   let catalogSig: CatalogSignature | null = null;
-  let ownWriteThisTurn = false;
+  const ownWriteIds = new Set<string>();
 
   function initMemoryContext(ctx: ExtensionContext, options: { showNotification: boolean }): boolean {
     settings = loadSettings();
@@ -121,18 +123,19 @@ export default function memoryMdExtension(pi: ExtensionAPI) {
     return undefined;
   });
 
-  // Absorb this session's own writes right after the turn ends, so the next turn's
-  // diff only reports foreign changes. Without own writes the signature is left
-  // untouched: mid-turn foreign writes surface at the next turn boundary.
+  // Absorb this session's own tool writes right after the turn ends, record by record, so the next
+  // turn's diff reports everything else: another session, an edit tool, a shell redirect.
   pi.on("turn_end", async (_event, ctx) => {
-    if (!ownWriteThisTurn || !settings.enabled) return;
-    ownWriteThisTurn = false;
+    if (!ownWriteIds.size || !settings.enabled) return;
     const memoryDir = getMemoryDir(settings, ctx.cwd);
-    if (fs.existsSync(memoryDir)) catalogSig = readCatalogSignature(memoryDir);
+    if (catalogSig && fs.existsSync(memoryDir)) {
+      absorbOwnWrites(catalogSig, readCatalogSignature(memoryDir), ownWriteIds);
+    }
+    ownWriteIds.clear();
   });
 
-  registerAllMemoryTools(pi, settings, () => {
-    ownWriteThisTurn = true;
+  registerAllMemoryTools(pi, settings, (...ids) => {
+    for (const id of ids) ownWriteIds.add(id);
   });
 
   pi.registerCommand("memory-refresh", {

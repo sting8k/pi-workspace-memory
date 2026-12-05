@@ -4,10 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  absorbOwnWrites,
   diffCatalogSignatures,
   ensureProjectMemoryInitialized,
+  formatMemoryRead,
   getMemoryDir,
+  MAX_RECORD_BYTES,
   readCatalogSignature,
+  readMemoryFile,
   readPrunedIds,
   renderUpdateNotice,
   upsertMemoryCatalog,
@@ -153,4 +157,49 @@ test("readPrunedIds parses the .pruned.log tail and tolerates absence", () => {
   const ids = readPrunedIds(memoryDir);
   assert.ok(ids.has("event.old"));
   assert.equal(ids.size, 1);
+});
+
+test("a record over the size limit is named in the change notice and in a read, under it neither", () => {
+  const { memoryDir } = fixture();
+  ensureProjectMemoryInitialized(memoryDir);
+  const small = writeRecord(memoryDir, "state.small", "Small note");
+  const ledger = writeRecord(memoryDir, "state.ledger", "Work ledger");
+  const before = readCatalogSignature(memoryDir);
+
+  // grown past the limit by a direct file write, the way the large records on the real store grew
+  fs.appendFileSync(ledger, "x".repeat(MAX_RECORD_BYTES));
+  fs.appendFileSync(small, "x");
+  const delta = diffCatalogSignatures(before, readCatalogSignature(memoryDir));
+  const notice = renderUpdateNotice(delta, new Set());
+  assert.match(
+    notice,
+    /~ @state\.ledger — Work ledger \(\d+\.\d KB stored, over the 8\.0 KB record limit: memory_write refuses/,
+  );
+  assert.match(notice, /~ @state\.small — Small note$/m);
+
+  assert.match(formatMemoryRead(readMemoryFile(ledger)), /\(\d+\.\d KB stored, over the 8\.0 KB record limit/);
+  assert.doesNotMatch(formatMemoryRead(readMemoryFile(small)), /record limit/);
+});
+
+test("own tool writes are absorbed per record, a direct edit in the same turn is still reported", () => {
+  const { workspace, settings, memoryDir } = fixture();
+  ensureProjectMemoryInitialized(memoryDir);
+  const edited = writeRecord(memoryDir, "state.edited", "Edited by hand");
+  writeRecord(memoryDir, "state.own", "Written by the tool");
+  const baseline = readCatalogSignature(memoryDir);
+
+  // a direct edit and a tool write of another record in the same turn; turn_end absorbs only the ids
+  // the memory_* tools reported
+  fs.appendFileSync(edited, "x".repeat(MAX_RECORD_BYTES));
+  writeRecord(memoryDir, "state.own", "Rewritten by the tool", { updated: "2026-09-16T00:00:00.000Z" });
+  absorbOwnWrites(baseline, readCatalogSignature(memoryDir), ["state.own"]);
+
+  const delta = diffCatalogSignatures(baseline, readCatalogSignature(memoryDir));
+  assert.ok(delta, "the direct edit must still be reported");
+  assert.deepEqual(
+    delta.updated.map((entry) => entry.id),
+    ["state.edited"],
+  );
+  assert.match(renderUpdateNotice(delta, new Set()), /over the 8\.0 KB record limit/);
+  assert.ok(workspace && settings);
 });

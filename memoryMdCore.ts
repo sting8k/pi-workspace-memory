@@ -301,6 +301,20 @@ export function loadSettings(): MemoryMdSettings {
  * File operations
  */
 
+/**
+ * A record is one small note: `memory_write` refuses a stored file over this. Direct file edits are not
+ * blocked, so the two places that print a single record to an agent say when one is over it.
+ */
+export const MAX_RECORD_BYTES = 8 * 1024;
+
+const asKb = (bytes: number) => `${(bytes / 1024).toFixed(1)} KB`;
+
+/** Stored size against the limit, or null when the record is within it (or its size is unknown). */
+export function recordOversize(bytes: number | undefined): string | null {
+  if (!(Number(bytes) > MAX_RECORD_BYTES)) return null;
+  return `${asKb(Number(bytes))} stored, over the ${asKb(MAX_RECORD_BYTES)} record limit: memory_write refuses it at this size, so bring it down to what is current`;
+}
+
 export const MEMORY_FACTS_START = "<!-- memory:facts:v1 -->";
 export const MEMORY_FACTS_END = "<!-- /memory:facts -->";
 
@@ -543,12 +557,22 @@ function pushListSection(lines: string[], title: string, values?: string[]): voi
   lines.push("", `## ${title}`, ...values.map((value) => `- ${value}`));
 }
 
+function memoryFileSize(filePath: string): number {
+  try {
+    return fs.statSync(filePath).size;
+  } catch {
+    return 0;
+  }
+}
+
 export function formatMemoryRead(memory: MemoryFile, view: MemoryReadView = "full"): string {
   const { id, kind, description = "No description", tags, summary, concepts, claims = [] } = memory.frontmatter;
   const labels = foldLabels(tags, concepts);
+  const oversize = recordOversize(memoryFileSize(memory.path));
   const lines = [
     `# ${description}`,
     "",
+    ...(oversize ? [`(${oversize})`, ""] : []),
     `ID: ${id ? `@${id}` : "none"}`,
     `Kind: ${kind ?? "legacy"}${memory.frontmatter.lifespan ? ` (${memory.frontmatter.lifespan})` : ""}`,
     ...(memory.frontmatter.updated
@@ -1411,6 +1435,19 @@ export interface CatalogDelta {
 
 const CATALOG_CHANGE_KEYS = ["mtimeMs", "updated", "supersededBy"] as const;
 
+/**
+ * Advance the notice baseline over the records this session wrote through a memory_* tool, and only
+ * those: a change made any other way, including this session's own direct file edit, is still reported
+ * once at the next prompt.
+ */
+export function absorbOwnWrites(baseline: CatalogSignature, now: CatalogSignature, ownIds: Iterable<string>): void {
+  for (const id of ownIds) {
+    const entry = now.get(id);
+    if (entry) baseline.set(id, entry);
+    else baseline.delete(id);
+  }
+}
+
 export function diffCatalogSignatures(oldSig: CatalogSignature, newSig: CatalogSignature): CatalogDelta | null {
   const added: MemoryCatalogEntry[] = [];
   const updated: MemoryCatalogEntry[] = [];
@@ -1435,9 +1472,15 @@ export function diffCatalogSignatures(oldSig: CatalogSignature, newSig: CatalogS
 export function renderUpdateNotice(delta: CatalogDelta, prunedIds: Set<string>): string {
   const line = (entry: MemoryCatalogEntry, mark: string, suffix = "") =>
     `  ${mark} @${entry.id}${suffix}${entry.sensitive ? " (sensitive)" : ` — ${entry.description}`}`;
+  // A record that grew past the limit outside memory_write (an edit tool, a shell redirect) is named
+  // where it is already being reported; the size comes from the catalog's stat, no file is read.
+  const sized = (entry: MemoryCatalogEntry, mark: string) => {
+    const oversize = recordOversize(entry.size);
+    return oversize ? `${line(entry, mark)} (${oversize})` : line(entry, mark);
+  };
   const lines = [
-    ...delta.added.map((entry) => line(entry, "+")),
-    ...delta.updated.map((entry) => line(entry, "~")),
+    ...delta.added.map((entry) => sized(entry, "+")),
+    ...delta.updated.map((entry) => sized(entry, "~")),
     ...delta.removed.map((entry) => line(entry, "-", prunedIds.has(entry.id) ? " (pruned)" : "")),
   ];
   const cap = 10;

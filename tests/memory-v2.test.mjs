@@ -1058,10 +1058,7 @@ test("memory_write rejects over-long summary and description but not stored long
     }
 
     // A claim and a fact value are one statement each: 600 chars, accepted to 660.
-    for (const args of [
-      { claims: ["c".repeat(661)] },
-      { facts: { log: "f".repeat(661) } },
-    ]) {
+    for (const args of [{ claims: ["c".repeat(661)] }, { facts: { log: "f".repeat(661) } }]) {
       const over = await write({ path: "state/limits.md", kind: "state", description: "Limits", ...args });
       assert.match(
         over.content[0].text,
@@ -1106,23 +1103,28 @@ test("memory_write rejects over-long summary and description but not stored long
     });
     assert.match(both.content[0].text, /too long: claim 2 \(700 chars\), fact log \(800 chars\)/);
 
-    // the record limit is 8 KB of stored file, with no tolerance
-    const filler = (count) => Array.from({ length: count }, (_, i) => `claim ${i} ${"c".repeat(500)}`);
-    const underLimit = await write({
+    // the record limit is 8 KB of the stored file, with no tolerance: exactly 8192 bytes is accepted
+    // and one byte more is not, so the edge is pinned (notes pad the body to the byte).
+    const recordPath = path.join(memoryDir, "records", "state.limits.md");
+    const sized = (bytes) => ({
       path: "state/limits.md",
       kind: "state",
       description: "Limits",
-      claims: filler(15),
+      claims: ["edge"],
+      notes: "n".repeat(bytes),
     });
-    assert.notEqual(underLimit.details?.error, true);
-    const stored = fs.statSync(path.join(memoryDir, "records", "state.limits.md")).size;
-    assert.ok(stored > 7 * 1024 && stored <= 8 * 1024, `stored ${stored}`);
-    const tooBig = await write({
-      path: "state/limits.md",
-      kind: "state",
-      description: "Limits",
-      claims: filler(17),
-    });
+    let padding = 8192 - 200;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      await write(sized(padding));
+      const size = fs.statSync(recordPath).size;
+      if (size === 8192) break;
+      padding += 8192 - size;
+    }
+    const atLimit = await write(sized(padding));
+    assert.notEqual(atLimit.details?.error, true);
+    const stored = fs.statSync(recordPath).size;
+    assert.equal(stored, 8192);
+    const tooBig = await write(sized(padding + 1));
     assert.match(
       tooBig.content[0].text,
       /record is \d+ bytes as stored, \d+\.\d KB \(max 8192 bytes, 8\.0 KB\).*own record/,

@@ -20,6 +20,7 @@ import {
   getMemoryCatalog,
   getMemoryDir,
   isDatedMemoryId,
+  MAX_RECORD_BYTES,
   markRecordSuperseded,
   memoryFileFromCatalogEntry,
   memoryTimestamp,
@@ -437,8 +438,14 @@ export function registerMemoryRead(pi: ExtensionAPI, settings: MemoryMdSettings)
 const MAX_SIMILAR_STATE_HINTS = 3;
 const MAX_SUMMARY_CHARS = 300;
 const MAX_DESCRIPTION_CHARS = 160;
-/** A record is one small note: the stored file, and each claim or fact value inside it. */
-const MAX_RECORD_BYTES = 8 * 1024;
+/**
+ * Records this session changed through a memory_* tool, by id: only these are absorbed into the
+ * change-notice baseline, so anything else that touches a record (including this session's own direct
+ * file edit) is still reported once.
+ */
+export type OwnMutation = (...ids: string[]) => void;
+
+/** Each claim or fact value inside a record; the record limit itself lives in memoryMdCore. */
 const MAX_ITEM_CHARS = 600;
 
 // The published limits stay 300 and 160; a write may run 10% over them. Limits apply to the structured
@@ -498,7 +505,7 @@ function assertRecordSize(storedText: string): void {
   );
 }
 
-export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings, onOwnMutation?: () => void): void {
+export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings, onOwnMutation?: OwnMutation): void {
   pi.registerTool({
     name: "memory_write",
     label: "Memory Write",
@@ -582,7 +589,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
     }),
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      onOwnMutation?.();
       const {
         path: relPath,
         content,
@@ -834,6 +840,8 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           throw new Error(`memory_write failed partway and was rolled back best-effort: ${(error as Error).message}`);
         }
 
+        onOwnMutation?.(target.id, ...supersededIds);
+
         const relTarget = path.relative(memoryDir, target.filePath);
         const warnings = buildMemoryWriteWarnings({
           summary,
@@ -947,7 +955,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
   });
 }
 
-export function registerMemoryDelete(pi: ExtensionAPI, settings: MemoryMdSettings, onOwnMutation?: () => void): void {
+export function registerMemoryDelete(pi: ExtensionAPI, settings: MemoryMdSettings, onOwnMutation?: OwnMutation): void {
   pi.registerTool({
     name: "memory_delete",
     label: "Memory Delete",
@@ -958,11 +966,11 @@ export function registerMemoryDelete(pi: ExtensionAPI, settings: MemoryMdSetting
     }),
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      onOwnMutation?.();
       const { path: target } = params as { path: string };
       const memoryDir = getMemoryDir(settings, ctx.cwd);
       try {
         const deleted = deleteMemoryFile(memoryDir, target);
+        onOwnMutation?.(deleted.id, ...deleted.unhidden);
         const responseParts = [`Memory deleted: ${deleted.path} (@${deleted.id})`];
         if (deleted.unhidden.length) {
           responseParts.push(
@@ -1157,7 +1165,11 @@ export function registerMemorySearch(pi: ExtensionAPI, settings: MemoryMdSetting
   });
 }
 
-export function registerAllMemoryTools(pi: ExtensionAPI, settings: MemoryMdSettings, onOwnMutation?: () => void): void {
+export function registerAllMemoryTools(
+  pi: ExtensionAPI,
+  settings: MemoryMdSettings,
+  onOwnMutation?: OwnMutation,
+): void {
   registerMemoryRead(pi, settings);
   registerMemoryWrite(pi, settings, onOwnMutation);
   registerMemorySearch(pi, settings);
