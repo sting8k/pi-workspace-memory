@@ -539,15 +539,13 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
       ),
       concepts: Type.Optional(Type.Array(Type.String({ description: "Old name of tags; values are added to tags" }))),
       claims: Type.Optional(
-        Type.Array(
-          Type.String({ description: "Important conclusions or decisions, one statement each (max 600 chars)" }),
-        ),
+        Type.Array(Type.String({ description: `One statement each (max ${MAX_ITEM_CHARS} chars)` })),
       ),
       facts: Type.Optional(
         Type.Record(
           Type.String(),
           Type.Any({
-            description: "Machine-readable scalar/array fact values (max 600 chars per value, array per element)",
+            description: `Scalar or array values (max ${MAX_ITEM_CHARS} chars per value or array element)`,
           }),
         ),
       ),
