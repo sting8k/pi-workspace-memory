@@ -1057,15 +1057,97 @@ test("memory_write rejects over-long summary and description but not stored long
       fs.rmSync(path.join(memoryDir, "records", "state.limits.md"));
     }
 
+    // A claim and a fact value are one statement each: 600 chars, accepted to 660.
+    for (const args of [
+      { claims: ["c".repeat(661)] },
+      { facts: { log: "f".repeat(661) } },
+    ]) {
+      const over = await write({ path: "state/limits.md", kind: "state", description: "Limits", ...args });
+      assert.match(
+        over.content[0].text,
+        /too long: (claim 1|fact log) \(661 chars\) \(limit 600 chars each, up to 660 accepted\)/,
+      );
+      assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.limits.md")));
+    }
+    const atItemLimit = await write({
+      path: "state/limits.md",
+      kind: "state",
+      description: "Limits",
+      claims: ["c".repeat(660)],
+      facts: { log: "f".repeat(660) },
+    });
+    assert.notEqual(atItemLimit.details?.error, true);
+    fs.rmSync(path.join(memoryDir, "records", "state.limits.md"));
+
+    // an array fact is a list of short values: measured per element, not as one stored line
+    const list = await write({
+      path: "state/limits.md",
+      kind: "state",
+      description: "Limits",
+      facts: { commands: Array.from({ length: 20 }, (_, i) => `command ${i} ${"c".repeat(80)}`) },
+    });
+    assert.notEqual(list.details?.error, true);
+    fs.rmSync(path.join(memoryDir, "records", "state.limits.md"));
+    const longElement = await write({
+      path: "state/limits.md",
+      kind: "state",
+      description: "Limits",
+      facts: { commands: ["short", "c".repeat(661)] },
+    });
+    assert.match(longElement.content[0].text, /too long: fact commands\[1\] \(661 chars\)/);
+
+    // one write names every item over the limit, so the resend does not have to find them one by one
+    const both = await write({
+      path: "state/limits.md",
+      kind: "state",
+      description: "Limits",
+      claims: ["ok", "c".repeat(700)],
+      facts: { log: "f".repeat(800) },
+    });
+    assert.match(both.content[0].text, /too long: claim 2 \(700 chars\), fact log \(800 chars\)/);
+
+    // the record limit is 8 KB of stored file, with no tolerance
+    const filler = (count) => Array.from({ length: count }, (_, i) => `claim ${i} ${"c".repeat(500)}`);
+    const underLimit = await write({
+      path: "state/limits.md",
+      kind: "state",
+      description: "Limits",
+      claims: filler(15),
+    });
+    assert.notEqual(underLimit.details?.error, true);
+    const stored = fs.statSync(path.join(memoryDir, "records", "state.limits.md")).size;
+    assert.ok(stored > 7 * 1024 && stored <= 8 * 1024, `stored ${stored}`);
     const tooBig = await write({
       path: "state/limits.md",
       kind: "state",
       description: "Limits",
-      claims: ["c".repeat(9000)],
-      facts: { log: "f".repeat(8000) },
+      claims: filler(17),
     });
-    assert.match(tooBig.content[0].text, /record is 17 KB \(max 16 KB\).*event records/);
-    assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.limits.md")));
+    assert.match(
+      tooBig.content[0].text,
+      /record is \d+ bytes as stored, \d+\.\d KB \(max 8192 bytes, 8\.0 KB\).*own record/,
+    );
+    // the rejected write left the record that was already there untouched
+    assert.equal(fs.statSync(path.join(memoryDir, "records", "state.limits.md")).size, stored);
+    fs.rmSync(path.join(memoryDir, "records", "state.limits.md"));
+
+    // a record already over the limit on disk is not re-checked: the next write only has to meet it
+    const oversizePath = path.join(memoryDir, "records", "state.oversize.md");
+    writeMemoryFile(oversizePath, "x".repeat(20000), {
+      id: "state.oversize",
+      kind: "state",
+      description: "Oversize",
+      lifespan: "standing",
+    });
+    upsertMemoryCatalog(memoryDir, oversizePath);
+    const shrunk = await write({
+      path: "state/oversize.md",
+      kind: "state",
+      description: "Oversize trimmed",
+      claims: ["now small"],
+    });
+    assert.notEqual(shrunk.details?.error, true);
+    assert.ok(fs.statSync(oversizePath).size < 8 * 1024);
 
     // a legacy record with a long stored summary stays readable and can be overwritten without passing summary
     writeMemoryFile(path.join(memoryDir, "records", "state.legacy.md"), "# Legacy\n", {

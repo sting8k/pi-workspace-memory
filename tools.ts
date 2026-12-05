@@ -4,6 +4,7 @@ import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { keyHint } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "@sinclair/typebox";
+import { stringifyFrontmatter } from "./frontmatter.js";
 import {
   buildStructuredMemoryContent,
   deleteMemoryFile,
@@ -38,7 +39,13 @@ import {
   writeMemoryFile,
 } from "./memoryMdCore.js";
 import { searchMemoryFiles } from "./search-engine.js";
-import type { MemoryFrontmatter, MemoryMdSettings, MemoryReadView, StructuredMemoryFields } from "./types.js";
+import type {
+  MemoryFactValue,
+  MemoryFrontmatter,
+  MemoryMdSettings,
+  MemoryReadView,
+  StructuredMemoryFields,
+} from "./types.js";
 
 // Re-export types for convenience
 export type { ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
@@ -430,7 +437,9 @@ export function registerMemoryRead(pi: ExtensionAPI, settings: MemoryMdSettings)
 const MAX_SIMILAR_STATE_HINTS = 3;
 const MAX_SUMMARY_CHARS = 300;
 const MAX_DESCRIPTION_CHARS = 160;
-const MAX_RECORD_BYTES = 16 * 1024;
+/** A record is one small note: the stored file, and each claim or fact value inside it. */
+const MAX_RECORD_BYTES = 8 * 1024;
+const MAX_ITEM_CHARS = 600;
 
 // The published limits stay 300 and 160; a write may run 10% over them. Limits apply to the structured
 // input of this write only; stored values on disk are never re-checked.
@@ -448,6 +457,45 @@ function assertFieldLengths(description: string, summary?: string): void {
       );
     }
   }
+}
+
+/** A stored value's own text: a scalar as written, anything structured as its JSON. */
+function storedLength(value: unknown): number {
+  return typeof value === "string" ? value.length : JSON.stringify(value).length;
+}
+
+// One statement per claim and per fact value, measured as stored, an array fact per element: a list of
+// short values is one fact, and the record limit bounds the total. Every item over the limit is named in
+// one error, so a resend does not have to find them one failed write at a time.
+function assertItemLengths(claims: string[] | undefined, facts: Record<string, MemoryFactValue>): void {
+  const accepted = Math.floor(MAX_ITEM_CHARS * LENGTH_TOLERANCE);
+  const items: Array<readonly [string, number]> = (claims ?? []).map(
+    (claim, index) => [`claim ${index + 1}`, claim.length] as const,
+  );
+  for (const [key, value] of Object.entries(facts)) {
+    if (Array.isArray(value)) {
+      items.push(...value.map((element, index) => [`fact ${key}[${index}]`, storedLength(element)] as const));
+    } else {
+      items.push([`fact ${key}`, storedLength(value)]);
+    }
+  }
+  const over = items.filter(([, length]) => length > accepted);
+  if (!over.length) return;
+  throw new Error(
+    `too long: ${over.map(([item, length]) => `${item} (${length} chars)`).join(", ")} (limit ${MAX_ITEM_CHARS} chars each, up to ${accepted} accepted). ` +
+      "A claim or a fact is one statement: split it, or leave the detail where it already lives and name that place.",
+  );
+}
+
+// The stored file, the same bytes `ls -l` shows. No tolerance: a record this big is several records.
+function assertRecordSize(storedText: string): void {
+  const bytes = Buffer.byteLength(storedText, "utf-8");
+  if (bytes <= MAX_RECORD_BYTES) return;
+  const asKb = (value: number) => `${(value / 1024).toFixed(1)} KB`;
+  throw new Error(
+    `record is ${bytes} bytes as stored, ${asKb(bytes)} (max ${MAX_RECORD_BYTES} bytes, ${asKb(MAX_RECORD_BYTES)}). ` +
+      "Keep what is current in this record, give each lasting rule or decision its own record, and leave out what the repository or the logs already hold.",
+  );
 }
 
 export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings, onOwnMutation?: () => void): void {
@@ -482,9 +530,18 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         }),
       ),
       concepts: Type.Optional(Type.Array(Type.String({ description: "Old name of tags; values are added to tags" }))),
-      claims: Type.Optional(Type.Array(Type.String({ description: "Important conclusions or decisions" }))),
+      claims: Type.Optional(
+        Type.Array(
+          Type.String({ description: "Important conclusions or decisions, one statement each (max 600 chars)" }),
+        ),
+      ),
       facts: Type.Optional(
-        Type.Record(Type.String(), Type.Any({ description: "Machine-readable scalar/array fact values" })),
+        Type.Record(
+          Type.String(),
+          Type.Any({
+            description: "Machine-readable scalar/array fact values (max 600 chars per value, array per element)",
+          }),
+        ),
       ),
       relations: Type.Optional(
         Type.Record(
@@ -594,14 +651,8 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
 
         const contentValidation = validateMemoryContent(memoryContent);
         if (!contentValidation.valid) throw new Error(contentValidation.error);
-        // Body (facts, notes, raw content) plus claims, which live in frontmatter; input of this write only.
-        const recordBytes = Buffer.byteLength(memoryContent + (claims ?? []).join("\n"), "utf-8");
-        if (recordBytes > MAX_RECORD_BYTES) {
-          throw new Error(
-            `record is ${Math.ceil(recordBytes / 1024)} KB (max ${MAX_RECORD_BYTES / 1024} KB). ` +
-              "Keep current truth in the state and move history or logs into event records.",
-          );
-        }
+        // Items are checked on the input of this write only; stored values on disk are never re-checked.
+        assertItemLengths(claims, parseMemoryFacts(memoryContent).facts);
 
         const legacyPath = resolveMemoryPath(memoryDir, relPath);
         const legacyExists = fs.existsSync(legacyPath);
@@ -726,6 +777,9 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             : undefined;
         delete frontmatter.supersededBy;
         delete frontmatter.supersededAt;
+
+        // The size limit is checked on the file text itself, built here and written unchanged below.
+        assertRecordSize(stringifyFrontmatter(memoryContent, frontmatter));
 
         // Write-then-mark: the new record is written FIRST, so an interrupted run leaves the new
         // record plus a few not-yet-hidden records (harmless duplication) instead of lost content.
