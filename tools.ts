@@ -17,6 +17,7 @@ import {
   findMemoryBacklinks,
   findMemoryFileById,
   findSimilarStates,
+  formatMemoryAge,
   formatMemoryRead,
   getCurrentDate,
   getMemoryCatalog,
@@ -27,6 +28,7 @@ import {
   memoryTimestamp,
   normalizeConceptSearchQuery,
   normalizeMemoryConcepts,
+  noteMemoryRead,
   parseMemoryFacts,
   readMemoryFile,
   rebuildMemoryCatalog,
@@ -410,6 +412,8 @@ export function registerMemoryRead(pi: ExtensionAPI, settings: MemoryMdSettings)
             ? formatBacklinks(findMemoryBacklinks(memoryDir, memory.frontmatter.id))
             : "";
 
+        if (memory.frontmatter.id) noteMemoryRead(memoryDir, [memory.frontmatter.id]);
+
         return {
           content: [{ type: "text", text: `${formatMemoryRead(memory, view)}${supersededNote}${backlinksNote}` }],
           details: { path: path.relative(memoryDir, fullPath), frontmatter: memory.frontmatter, view },
@@ -454,6 +458,9 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
       "Create or replace a structured project memory record. Logical state/ and events/ paths are stored under records/<stable-id>.md. " +
       "Prefer summary, concepts, claims, facts, relations, and optional notes over long prose. " +
       "state = current truth: overwrite the same id instead of adding snapshots. " +
+      "A new state needs lifespan: 'standing' = true until someone changes it (rules, preferences, architecture, environment); " +
+      "'working' = true while the work is in flight (progress, plan, spec, handoff). " +
+      "Events and working states that are neither written nor read while the project moves on are removed automatically; standing states never are. " +
       "event = a milestone, decision, or result worth recalling later, not a per-action log. " +
       "Never store session-local details (pids, /tmp paths, idle/busy status, unpushed SHAs). " +
       "relations: name -> @id of an existing record in this project; prefer common names (follows, extends, corrects, builds_on, refines, depends_on, related). " +
@@ -505,6 +512,12 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           description: "Optional lifecycle; inferred from logical path or record ID and must match it",
         }),
       ),
+      lifespan: Type.Optional(
+        Type.Union([Type.Literal("standing"), Type.Literal("working")], {
+          description:
+            "States only, required when creating one; an overwrite keeps the stored value unless you pass a new one",
+        }),
+      ),
       forceCreate: Type.Optional(
         Type.Boolean({ description: "Bypass the dated-ID block and pre-write dedup checks and force a fresh record" }),
       ),
@@ -533,6 +546,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         tags,
         sensitive,
         kind: requestedKind,
+        lifespan,
         forceCreate,
         supersedes,
       } = params as {
@@ -542,6 +556,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         tags?: string[];
         sensitive?: boolean;
         kind?: "state" | "event";
+        lifespan?: "standing" | "working";
         forceCreate?: boolean;
         supersedes?: string[];
       } & StructuredMemoryFields;
@@ -655,6 +670,15 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         const beforeRaw = existingPath ? fs.readFileSync(existingPath, "utf-8") : undefined;
         const existing = targetExists ? readMemoryFile(target.filePath) : legacyExisting;
 
+        // Only the writer knows whether a state is a standing truth or the status of work in flight,
+        // and the answer decides whether it may ever expire, so a new state has to say.
+        if (target.kind === "state" && !existing && !lifespan) {
+          throw new Error(
+            "A new state needs lifespan. 'standing': true until someone changes it (rules, preferences, architecture, environment); it never expires. " +
+              "'working': true while the work is in flight (progress, plan, spec, handoff); it leaves the injected list and is later removed once the project moves on without it being written or read.",
+          );
+        }
+
         // Validate supersede targets before any file is touched, so a bad reference never leaves
         // a half-applied write behind. Already-superseded targets are skipped later (reported,
         // not fatal). Structured fields are captured here for the merge receipt.
@@ -706,7 +730,9 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           created: existing?.frontmatter.created ?? today,
           updated: today,
           ...(tags && { tags }),
+          ...(lifespan && { lifespan }),
         };
+        if (target.kind !== "state") delete frontmatter.lifespan;
         if (finalSensitive) frontmatter.sensitive = true;
         else delete frontmatter.sensitive;
         delete frontmatter.id;
@@ -986,6 +1012,7 @@ function buildMemoryListResult(
       kind: entry.kind,
       description: entry.description,
       supersededBy: entry.supersededBy,
+      age: formatMemoryAge(entry.updated ?? entry.created),
     }));
   const total = allFiles.length;
   const pageSize = Math.min(MAX_LIST_LIMIT, Math.max(1, Math.floor(limit)));
@@ -996,7 +1023,7 @@ function buildMemoryListResult(
   const list = files
     .map(
       (entry) =>
-        `  - ${entry.path} (@${entry.id})${supersededSuffix(memoryDir, entry.supersededBy)}\n    ${entry.kind}: ${entry.description ?? "No description"}`,
+        `  - ${entry.path} (@${entry.id})${supersededSuffix(memoryDir, entry.supersededBy)}\n    ${entry.kind}${entry.age ? `, ${entry.age}` : ""}: ${entry.description ?? "No description"}`,
     )
     .join("\n");
   const nextArgs = [
@@ -1141,12 +1168,19 @@ export function registerMemorySearch(pi: ExtensionAPI, settings: MemoryMdSetting
             id,
             kind: entry?.kind,
             supersededBy: entry?.supersededBy,
+            age: formatMemoryAge(entry?.updated ?? entry?.created),
             match: h.snippet,
             matchCount: h.matchCount,
             matchedIn: h.matchedIn,
             next: `memory_read({ path: "@${id}", view: "knowledge" })`,
           };
         });
+
+        // A record whose snippet was shown has been used, same as one opened with memory_read.
+        noteMemoryRead(
+          memoryDir,
+          results.map((r) => r.id),
+        );
 
         return {
           content: [
@@ -1158,7 +1192,7 @@ export function registerMemorySearch(pi: ExtensionAPI, settings: MemoryMdSetting
                   : `Found ${results.length} result(s):\n\n${results
                       .map(
                         (r) =>
-                          `  ${r.path} (@${r.id})${supersededSuffix(memoryDir, r.supersededBy)}\n  ${r.match}\n  Next: ${r.next}`,
+                          `  ${r.path} (@${r.id})${r.age ? `, updated ${r.age}` : ""}${supersededSuffix(memoryDir, r.supersededBy)}\n  ${r.match}\n  Next: ${r.next}`,
                       )
                       .join("\n\n")}`,
             },

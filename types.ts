@@ -6,6 +6,8 @@ import type { FrontmatterData } from "./frontmatter.js";
 
 export type MemoryKind = "state" | "event";
 export type MemoryReadView = "full" | "summary" | "knowledge";
+/** How a state ends: standing = true until someone changes it; working = true while the work is in flight. */
+export type MemoryLifespan = "standing" | "working";
 
 export type MemoryFactValue = string | number | boolean | null | Array<string | number | boolean | null>;
 export type MemoryFactInputValue = MemoryFactValue | { [key: string]: MemoryFactInputValue };
@@ -55,6 +57,8 @@ export interface MemoryFrontmatter {
   concepts?: string[];
   claims?: string[];
   sensitive?: boolean;
+  /** States only. Absent on records written before lifespans existed: those never settle or expire. */
+  lifespan?: MemoryLifespan;
   limit?: number;
   tags?: string[];
   created?: string;

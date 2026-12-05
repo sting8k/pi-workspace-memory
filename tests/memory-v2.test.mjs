@@ -11,6 +11,7 @@ import {
   buildStructuredMemoryContent,
   createMemoryId,
   deleteMemoryFile,
+  expireUnusedMemory,
   findMemoryFileById,
   formatMemoryRead,
   getConceptDictionary,
@@ -48,13 +49,29 @@ function fixture() {
   return { root, workspace, settings };
 }
 
-function fakePi() {
+// New states must declare a lifespan. Tests about other behavior get "standing" filled in here;
+// pass { rawWrite: true } to exercise memory_write exactly as called.
+function fakePi({ rawWrite = false } = {}) {
   const tools = new Map();
   return {
     tools,
     pi: {
       registerTool(tool) {
-        tools.set(tool.name, tool);
+        if (tool.name !== "memory_write" || rawWrite) {
+          tools.set(tool.name, tool);
+          return;
+        }
+        tools.set(tool.name, {
+          ...tool,
+          execute: (id, params, ...rest) => {
+            const isState = params.kind === "state" || /^(state\/|records\/state\.)/.test(params.path ?? "");
+            return tool.execute(
+              id,
+              isState && !params.lifespan ? { lifespan: "standing", ...params } : params,
+              ...rest,
+            );
+          },
+        });
       },
     },
   };
@@ -862,7 +879,7 @@ test("context rebuilds old catalogs before filtering sensitive memories", () => 
     const context = buildMemoryContext(settings, workspace);
     assert.match(context, /Public context/);
     assert.doesNotMatch(context, /Secret token path/);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(memoryDir, ".catalog.json"), "utf-8")).version, 5);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(memoryDir, ".catalog.json"), "utf-8")).version, 6);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1454,7 +1471,7 @@ test("supersedes hides old records, survives rebuild, and resurrects on delete",
     const searchAll = await tools
       .get("memory_search")
       .execute("s1", { query: "Record", includeSuperseded: true }, signal, () => {}, cwd);
-    assert.match(searchAll.content[0].text, /@event\.c\) \(superseded by @event\.b\)/);
+    assert.match(searchAll.content[0].text, /@event\.c\), updated today \(superseded by @event\.b\)/);
     assert.match(searchAll.content[0].text, /@event\.b\)\n/);
     assert.ok(!/@event\.b\) \(superseded by/.test(searchAll.content[0].text));
 
@@ -2221,8 +2238,11 @@ test("memory_search without a query lists records and filters by kind", async ()
     assert.equal(all.details.mode, "list");
     assert.equal(all.details.count, 2);
     assert.match(all.content[0].text, /Memory files \(showing 1-2 of 2, newest first\):/);
-    assert.match(all.content[0].text, /records\/event\.deploy\.md \(@event\.deploy\)\n {4}event: Deploy run/);
-    assert.match(all.content[0].text, /records\/state\.runtime\.md \(@state\.runtime\)\n {4}state: Runtime config/);
+    assert.match(all.content[0].text, /records\/event\.deploy\.md \(@event\.deploy\)\n {4}event, today: Deploy run/);
+    assert.match(
+      all.content[0].text,
+      /records\/state\.runtime\.md \(@state\.runtime\)\n {4}state, today: Runtime config/,
+    );
     assert.doesNotMatch(all.content[0].text, /Cluster warnings/);
 
     const events = await tools.get("memory_search").execute("l2", { kind: "event" }, signal, () => {}, cwd);
@@ -2666,6 +2686,187 @@ test("relations must target existing records and show up as backlinks on read", 
       .get("memory_read")
       .execute("r2", { path: "@event.base", view: "summary" }, signal, () => {}, cwd);
     assert.doesNotMatch(summary.content[0].text, /Referenced by/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Lifespan, use tracking and expiry of unused records.
+
+function writeRecord(memoryDir, id, updated, extra = {}, content = `# ${id}`) {
+  const filePath = path.join(memoryDir, "records", `${id}.md`);
+  writeMemoryFile(filePath, content, {
+    id,
+    kind: id.startsWith("state.") ? "state" : "event",
+    description: `${id} description`,
+    created: updated,
+    updated,
+    ...extra,
+  });
+  return filePath;
+}
+
+function writeUsage(memoryDir, usage) {
+  fs.writeFileSync(path.join(memoryDir, ".usage.json"), JSON.stringify({ version: 1, days: [], read: {}, ...usage }));
+}
+
+test("a new state must declare its lifespan; an overwrite keeps it; events carry none", async () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const { pi, tools } = fakePi({ rawWrite: true });
+    registerMemoryWrite(pi, settings);
+    const write = (params) =>
+      tools.get("memory_write").execute("w", { claims: ["c"], ...params }, toolSignal(), () => {}, { cwd: workspace });
+    const memoryDir = getMemoryDir(settings, workspace);
+    const stored = (id) => readMemoryFile(findMemoryFileById(memoryDir, id)).frontmatter.lifespan;
+
+    const refused = await write({ path: "state/plan.md", description: "Plan" });
+    assert.equal(refused.details.error, true);
+    assert.match(refused.content[0].text, /A new state needs lifespan/);
+    assert.equal(findMemoryFileById(memoryDir, "@state.plan"), null);
+
+    await write({ path: "state/plan.md", description: "Plan", lifespan: "working" });
+    assert.equal(stored("@state.plan"), "working");
+    const rewritten = await write({ path: "state/plan.md", description: "Plan, step 2" });
+    assert.equal(rewritten.details.operation, "overwrite");
+    assert.equal(stored("@state.plan"), "working");
+
+    await write({ path: "events/done.md", description: "Done", lifespan: "working" });
+    assert.equal(stored("@event.done"), undefined);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("context shows record age, and a settled working state gives its slot to newer records", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const memoryDir = getMemoryDir(settings, workspace);
+    writeRecord(memoryDir, "state.plan", "2026-08-01", { lifespan: "working" });
+    writeRecord(memoryDir, "state.rule", "2026-08-01", { lifespan: "standing" });
+    writeRecord(memoryDir, "state.legacy", "2026-08-01");
+    for (let day = 2; day <= 11; day++)
+      writeRecord(memoryDir, `event.e${day}`, `2026-08-${String(day).padStart(2, "0")}`);
+
+    // Tracking starts today for a project seen for the first time, so nothing has settled yet.
+    const before = buildMemoryContext(settings, workspace);
+    assert.match(before, /\(@state\.plan\)\n {2}Kind: state, updated \d+d ago/);
+
+    // With tracking on since July, the project wrote on 10 days after the plan was last touched.
+    writeUsage(memoryDir, { since: "2026-07-01" });
+    const ids = injectedRecordIds(buildMemoryContext(settings, workspace));
+    assert.equal(ids.length, 10);
+    assert.equal(ids.includes("state.plan"), false);
+    assert.deepEqual(ids.filter((id) => id.startsWith("state.")).sort(), ["state.legacy", "state.rule"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("expiry removes only unused events and working states, after the grace period", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const memoryDir = getMemoryDir(settings, workspace);
+    const old = "2026-03-01";
+    for (const id of ["event.gone", "event.read", "event.target", "event.shown"]) writeRecord(memoryDir, id, old);
+    writeRecord(memoryDir, "state.plan", old, { lifespan: "working" });
+    writeRecord(memoryDir, "state.rule", old, { lifespan: "standing" });
+    writeRecord(memoryDir, "state.legacy", old);
+    // 8 later write-days; the first of them points at event.target.
+    for (let day = 1; day <= 8; day++) {
+      const body =
+        day === 1 ? `${MEMORY_FACTS_START}\nrelation.follows -> @event.target\n${MEMORY_FACTS_END}` : undefined;
+      writeRecord(memoryDir, `event.d${day}`, `2026-04-${String(day).padStart(2, "0")}`, {}, body);
+    }
+    const injected = new Set(["event.shown"]);
+    const exists = (id) => fs.existsSync(path.join(memoryDir, "records", `${id}.md`));
+
+    // First sight of the project: tracking starts today, which counts as a touch of every record.
+    assert.deepEqual(expireUnusedMemory(memoryDir, 14, injected, Date.parse("2027-06-01")), []);
+
+    writeUsage(memoryDir, { since: "2026-01-01", read: { "event.read": "2026-04-03" } });
+    // The 8th write-day is 2026-04-08; the 14-day grace has not passed on 2026-04-15.
+    assert.deepEqual(expireUnusedMemory(memoryDir, 14, injected, Date.parse("2026-04-15")), []);
+
+    const expired = expireUnusedMemory(memoryDir, 14, injected, Date.parse("2026-06-01"));
+    assert.deepEqual(expired.map((info) => info.id).sort(), ["event.gone", "state.plan"]);
+    assert.equal(expired[0].unusedSince, "2026-04-08");
+    for (const id of ["event.gone", "state.plan"]) assert.equal(exists(id), false);
+    for (const id of ["event.read", "event.target", "event.shown", "state.rule", "state.legacy", "event.d1"]) {
+      assert.equal(exists(id), true, id);
+    }
+    assert.match(fs.readFileSync(path.join(memoryDir, ".pruned.log"), "utf-8"), /\tevent\.gone\t.*\texpired=unused\t/);
+    assert.equal(
+      getMemoryCatalog(memoryDir).some((entry) => entry.id === "event.gone"),
+      false,
+    );
+    // pruneAfterDays 0 turns expiry off together with the tombstone sweep.
+    assert.deepEqual(expireUnusedMemory(memoryDir, 0, new Set(), Date.parse("2027-06-01")), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("opening a project expires its unused records, and a disabled prune leaves them", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const memoryDir = getMemoryDir(settings, workspace);
+    const old = writeRecord(memoryDir, "event.old", "2026-03-01");
+    // Two events a day over 8 write-days, so the ten newest fill the injected list.
+    for (let n = 1; n <= 16; n++)
+      writeRecord(memoryDir, `event.d${n}`, `2026-04-${String(Math.ceil(n / 2)).padStart(2, "0")}`);
+    writeUsage(memoryDir, { since: "2026-01-01" });
+
+    buildMemoryContext({ ...settings, pruneAfterDays: 0 }, workspace);
+    assert.equal(fs.existsSync(old), true);
+
+    const ids = injectedRecordIds(buildMemoryContext(settings, workspace));
+    assert.equal(ids.includes("event.old"), false);
+    assert.equal(fs.existsSync(old), false);
+    // 7 write-days after it: one short of the threshold.
+    assert.equal(fs.existsSync(path.join(memoryDir, "records", "event.d1.md")), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("memory_read and search hits count as use", async () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const { pi, tools } = fakePi();
+    registerMemoryWrite(pi, settings);
+    registerMemoryRead(pi, settings);
+    registerMemorySearch(pi, settings);
+    const cwd = { cwd: workspace };
+    const run = (name, params) => tools.get(name).execute(name, params, toolSignal(), () => {}, cwd);
+    for (const id of ["opened", "found", "untouched"]) {
+      await run("memory_write", { path: `events/${id}.md`, description: `${id} record`, claims: [`${id} claim`] });
+    }
+    const memoryDir = getMemoryDir(settings, workspace);
+    const readIds = () => Object.keys(JSON.parse(fs.readFileSync(path.join(memoryDir, ".usage.json"), "utf-8")).read);
+
+    const read = await run("memory_read", { path: "@event.opened" });
+    assert.match(read.content[0].text, /\nUpdated: \d{4}-\d{2}-\d{2} \(today\)\n/);
+    await run("memory_search", { query: "found", searchIn: "description" });
+    assert.deepEqual(readIds().sort(), ["event.found", "event.opened"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("opening one project sweeps aged tombstones in the others", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const memoryDir = getMemoryDir(settings, workspace);
+    writeRecord(memoryDir, "event.here", "2026-08-01");
+    const other = path.join(path.dirname(memoryDir), "other-project");
+    fs.mkdirSync(path.join(other, "records"), { recursive: true });
+    writeTombstone(other, "state.a", "state", undefined, undefined);
+    const tomb = writeTombstone(other, "state.b", "state", "state.a", OLD_MARKER);
+
+    buildMemoryContext(settings, workspace);
+    assert.equal(fs.existsSync(tomb), false);
+    assert.equal(fs.existsSync(path.join(other, "records", "state.a.md")), true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

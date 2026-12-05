@@ -11,6 +11,7 @@ import type {
   MemoryFile,
   MemoryFrontmatter,
   MemoryKind,
+  MemoryLifespan,
   MemoryMdSettings,
   MemoryReadView,
   ParsedFrontmatter,
@@ -135,7 +136,7 @@ export const MEMORY_FACTS_END = "<!-- /memory:facts -->";
 const MEMORY_KEY_PATTERN = /^[a-z][a-z0-9_.-]*$/;
 const MEMORY_RECORDS_DIR = "records";
 const MEMORY_CATALOG_FILE = ".catalog.json";
-const MEMORY_CATALOG_VERSION = 5;
+const MEMORY_CATALOG_VERSION = 6;
 const CONCEPT_DICTIONARY_FILE = ".concepts.json";
 
 export interface MemoryCatalogEntry {
@@ -147,6 +148,7 @@ export interface MemoryCatalogEntry {
   concepts: string[];
   claims: string[];
   sensitive?: boolean;
+  lifespan?: MemoryLifespan;
   tags: string[];
   created?: string;
   updated?: string;
@@ -641,7 +643,10 @@ export function formatMemoryRead(memory: MemoryFile, view: MemoryReadView = "ful
     `# ${description}`,
     "",
     `ID: ${id ? `@${id}` : "none"}`,
-    `Kind: ${kind ?? "legacy"}`,
+    `Kind: ${kind ?? "legacy"}${memory.frontmatter.lifespan ? ` (${memory.frontmatter.lifespan})` : ""}`,
+    ...(memory.frontmatter.updated
+      ? [`Updated: ${memory.frontmatter.updated.slice(0, 10)} (${formatMemoryAge(memory.frontmatter.updated)})`]
+      : []),
     `Tags: ${tags.join(", ") || "none"}`,
   ];
   if (view === "full") return [...lines, "", memory.content].join("\n");
@@ -926,6 +931,7 @@ function catalogEntryFromMemory(memoryDir: string, filePath: string): MemoryCata
     concepts: memory.frontmatter.concepts ?? [],
     claims: memory.frontmatter.claims ?? [],
     sensitive: memory.frontmatter.sensitive || undefined,
+    lifespan: memory.frontmatter.lifespan,
     tags: memory.frontmatter.tags ?? [],
     created: memory.frontmatter.created,
     updated: memory.frontmatter.updated,
@@ -1039,13 +1045,10 @@ export interface PrunedRecordInfo {
 const SWEEP_MIN_INTERVAL_MS = 60 * 60 * 1000;
 const sweepLastRunByDir = new Map<string, number>();
 
-/** Append one line per pruned record so disappearances stay explainable. */
-function appendPrunedLog(memoryDir: string, pruned: PrunedRecordInfo[]): void {
+/** Append one line per removed record (id, path, why) so disappearances stay explainable. */
+function appendPrunedLog(memoryDir: string, rows: Array<{ id: string; path: string; why: string }>): void {
   try {
-    const lines = pruned.map(
-      (p) =>
-        `${new Date().toISOString()}\t${p.id}\t${p.path}\tsupersededBy=${p.supersededBy}\tsupersededAt=${p.supersededAt}`,
-    );
+    const lines = rows.map((row) => `${new Date().toISOString()}\t${row.id}\t${row.path}\t${row.why}`);
     fs.appendFileSync(path.join(memoryDir, ".pruned.log"), `${lines.join("\n")}\n`, "utf-8");
   } catch {
     // Best-effort trace only.
@@ -1124,7 +1127,14 @@ export function sweepPrunableMemory(memoryDir: string, pruneAfterDays: number): 
   }
 
   rebuildMemoryCatalog(memoryDir);
-  appendPrunedLog(memoryDir, pruned);
+  appendPrunedLog(
+    memoryDir,
+    pruned.map((p) => ({
+      id: p.id,
+      path: p.path,
+      why: `supersededBy=${p.supersededBy}\tsupersededAt=${p.supersededAt}`,
+    })),
+  );
   return pruned;
 }
 
@@ -1145,6 +1155,218 @@ export function maybeSweepPrunableMemory(memoryDir: string, settings: MemoryMdSe
     // GC is never allowed to break injection.
     return [];
   }
+}
+
+/**
+ * Sweep superseded tombstones in every project, at most once a day (stamp file next to projects/).
+ * A tombstone was explicitly replaced, so it may go even while its project is never opened.
+ */
+function maybeSweepAllProjects(memoryDir: string, settings: MemoryMdSettings): void {
+  const days = settings.pruneAfterDays ?? 14;
+  if (!days) return;
+  try {
+    const projectsDir = path.dirname(memoryDir);
+    const stamp = path.join(path.dirname(projectsDir), ".sweep-all");
+    if (fs.existsSync(stamp) && Date.now() - fs.statSync(stamp).mtimeMs < 24 * 60 * 60 * 1000) return;
+    fs.writeFileSync(stamp, "");
+    for (const name of fs.readdirSync(projectsDir)) {
+      const dir = path.join(projectsDir, name);
+      if (dir !== memoryDir && fs.statSync(dir).isDirectory()) sweepPrunableMemory(dir, days);
+    }
+  } catch {
+    // GC is never allowed to break injection.
+  }
+}
+
+/**
+ * Lifecycle: use tracking and expiry of unused records.
+ *
+ * "Unused" is measured on the project's own clock: the days on which the project wrote memory.
+ * A project nobody opens does not age. A record's last touch is the latest of its last write, its
+ * last read (memory_read or a search result), and the day tracking began for the project. All of
+ * it is derived at read time from the catalog plus one sidecar file; records are never rewritten.
+ */
+const USAGE_FILE = ".usage.json";
+/** A working state this many project write-days without a rewrite or read gives up its injected slot. */
+export const SETTLE_AFTER_WRITE_DAYS = 5;
+/** Events and working states this many project write-days without a write or read are removed. */
+export const EXPIRE_AFTER_WRITE_DAYS = 8;
+
+export interface MemoryUsage {
+  version: 1;
+  /** Day tracking began for this project; counts as a touch of every record. */
+  since: string;
+  /** Project write-days, kept here so they survive the deletion of the records that had them. */
+  days: string[];
+  /** Record id -> last day it was read. */
+  read: Record<string, string>;
+}
+
+const dayOf = (iso?: string): string => (iso ?? "").slice(0, 10);
+
+function writeMemoryUsage(memoryDir: string, usage: MemoryUsage): void {
+  fs.writeFileSync(path.join(memoryDir, USAGE_FILE), `${JSON.stringify(usage)}\n`);
+}
+
+/** Stored usage merged with the write-days visible in the catalog; written back when either is new. */
+export function getMemoryUsage(memoryDir: string, entries = getMemoryCatalog(memoryDir)): MemoryUsage {
+  let stored: MemoryUsage | null = null;
+  try {
+    stored = JSON.parse(fs.readFileSync(path.join(memoryDir, USAGE_FILE), "utf-8")) as MemoryUsage;
+  } catch {
+    // First use in this project, or an unreadable file: start tracking today.
+  }
+  const days = new Set(stored?.days ?? []);
+  for (const entry of entries) {
+    for (const day of [dayOf(entry.created), dayOf(entry.updated)]) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(day)) days.add(day);
+    }
+  }
+  const usage: MemoryUsage = {
+    version: 1,
+    since: stored?.since ?? dayOf(getCurrentDate()),
+    days: [...days].sort(),
+    read: stored?.read ?? {},
+  };
+  if (!stored || usage.days.length !== stored.days?.length) {
+    try {
+      writeMemoryUsage(memoryDir, usage);
+    } catch {
+      // Tracking is best-effort.
+    }
+  }
+  return usage;
+}
+
+/** Record that these records were shown to the agent today (at most one write per record per day). */
+export function noteMemoryRead(memoryDir: string, ids: string[]): void {
+  try {
+    if (!ids.length || !fs.existsSync(memoryDir)) return;
+    const usage = getMemoryUsage(memoryDir);
+    const today = dayOf(getCurrentDate());
+    const fresh = ids.map(normalizeMemoryId).filter((id) => usage.read[id] !== today);
+    if (!fresh.length) return;
+    for (const id of fresh) usage.read[id] = today;
+    writeMemoryUsage(memoryDir, usage);
+  } catch {
+    // Use tracking must never break a read.
+  }
+}
+
+/** Project write-days after the record's last touch, oldest first. */
+export function idleWriteDays(entry: MemoryCatalogEntry, usage: MemoryUsage): string[] {
+  const lastTouch =
+    [dayOf(entry.updated ?? entry.created), usage.read[entry.id] ?? "", usage.since].sort().at(-1) ?? "";
+  return usage.days.filter((day) => day > lastTouch);
+}
+
+/** A working state the project has moved past: it no longer holds a reserved slot in the injected list. */
+function isSettled(entry: MemoryCatalogEntry, usage: MemoryUsage): boolean {
+  return (
+    entry.kind === "state" &&
+    entry.lifespan === "working" &&
+    idleWriteDays(entry, usage).length >= SETTLE_AFTER_WRITE_DAYS
+  );
+}
+
+export interface ExpiredRecordInfo {
+  id: string;
+  path: string;
+  /** Day the record reached EXPIRE_AFTER_WRITE_DAYS without a touch. */
+  unusedSince: string;
+}
+
+/**
+ * Delete records nobody uses any more. A record goes only when all of these hold:
+ * it is an event or a working state (standing and unclassified states never expire); the project
+ * wrote memory on EXPIRE_AFTER_WRITE_DAYS days since its last touch; `pruneAfterDays` calendar days
+ * have passed since then; it is not in the injected list; and no live record points at it.
+ */
+export function expireUnusedMemory(
+  memoryDir: string,
+  pruneAfterDays: number,
+  injectedIds: Set<string>,
+  now = Date.now(),
+): ExpiredRecordInfo[] {
+  if (!pruneAfterDays || pruneAfterDays <= 0 || !fs.existsSync(memoryDir)) return [];
+  const catalog = getMemoryCatalog(memoryDir);
+  const usage = getMemoryUsage(memoryDir, catalog);
+  const live = filterSupersededEntries(memoryDir, catalog);
+  const cutoff = now - pruneAfterDays * 24 * 60 * 60 * 1000;
+  const candidates = new Map<string, ExpiredRecordInfo & { concepts: string[] }>();
+  for (const entry of live) {
+    if (entry.kind === "state" && entry.lifespan !== "working") continue;
+    if (injectedIds.has(entry.id)) continue;
+    const unusedSince = idleWriteDays(entry, usage)[EXPIRE_AFTER_WRITE_DAYS - 1];
+    if (!unusedSince || Date.parse(unusedSince) >= cutoff) continue;
+    candidates.set(entry.id, { id: entry.id, path: entry.path, unusedSince, concepts: entry.concepts });
+  }
+  if (candidates.size === 0) return [];
+
+  // Keep whatever a remaining record still leans on: relation targets, and the superseder of a tombstone
+  // (removing it would bring the tombstone back to life).
+  for (const entry of catalog) {
+    if (entry.supersededBy) candidates.delete(normalizeMemoryId(entry.supersededBy));
+  }
+  for (const entry of live) {
+    if (candidates.size === 0) break;
+    const memory = readMemoryFile(path.join(memoryDir, entry.path));
+    if (!memory?.content.includes("relation.")) continue;
+    try {
+      for (const ref of Object.values(parseMemoryFacts(memory.content).relations)) {
+        candidates.delete(normalizeMemoryId(ref));
+      }
+    } catch {
+      // An unreadable facts block names no targets we can honor.
+    }
+  }
+
+  const expired: Array<ExpiredRecordInfo & { concepts: string[] }> = [];
+  for (const info of candidates.values()) {
+    try {
+      fs.rmSync(path.join(memoryDir, info.path), { force: true });
+      delete usage.read[info.id];
+      expired.push(info);
+    } catch {
+      // Best-effort GC: a failed unlink must not abort the sweep.
+    }
+  }
+  if (expired.length === 0) return [];
+  writeMemoryUsage(memoryDir, usage);
+  rebuildMemoryCatalog(memoryDir);
+  reconcileConceptDictionary(
+    memoryDir,
+    expired.flatMap((info) => info.concepts),
+  );
+  appendPrunedLog(
+    memoryDir,
+    expired.map((info) => ({ id: info.id, path: info.path, why: `expired=unused\tunusedSince=${info.unusedSince}` })),
+  );
+  return expired.map(({ id, path: recordPath, unusedSince }) => ({ id, path: recordPath, unusedSince }));
+}
+
+const expireLastRunByDir = new Map<string, number>();
+
+/** Throttled expiry for the injection path: at most once per hour per project directory. */
+function maybeExpireUnusedMemory(memoryDir: string, settings: MemoryMdSettings, injectedIds: Set<string>): void {
+  const days = settings.pruneAfterDays ?? 14;
+  if (!days) return;
+  const now = Date.now();
+  if (now - (expireLastRunByDir.get(memoryDir) ?? 0) < SWEEP_MIN_INTERVAL_MS) return;
+  expireLastRunByDir.set(memoryDir, now);
+  try {
+    expireUnusedMemory(memoryDir, days, injectedIds);
+  } catch {
+    // GC is never allowed to break injection.
+  }
+}
+
+/** "today", "1d ago", "113d ago"; empty when the date is missing or unreadable. */
+export function formatMemoryAge(iso: string | undefined, now = Date.now()): string {
+  const timestamp = iso ? Date.parse(iso) : Number.NaN;
+  if (Number.isNaN(timestamp)) return "";
+  const days = Math.floor((now - timestamp) / (24 * 60 * 60 * 1000));
+  return days <= 0 ? "today" : `${days}d ago`;
 }
 
 /**
@@ -1558,7 +1780,9 @@ export function buildMemoryContext(settings: MemoryMdSettings, cwd: string): str
   // Passive prune rides along (throttled to once per hour per project) — GC on
   // the injection path, never on the memory_write hot path.
   maybeSweepPrunableMemory(memoryDir, settings);
+  maybeSweepAllProjects(memoryDir, settings);
 
+  const usage = getMemoryUsage(memoryDir);
   const candidates = filterSupersededEntries(memoryDir, getMemoryCatalog(memoryDir))
     .filter((entry) => !entry.sensitive)
     .sort(
@@ -1569,9 +1793,11 @@ export function buildMemoryContext(settings: MemoryMdSettings, cwd: string): str
 
   // Reserve up to STATE_INJECTION_QUOTA slots for the newest state records and the rest for the newest
   // events, with two-way backfill: a shortfall on either kind is filled by the newest records of the
-  // other kind, capped at MAX_INJECTED_MEMORY_FILES total.
+  // other kind, capped at MAX_INJECTED_MEMORY_FILES total. Settled working states hold no reserved slot:
+  // they only fill what is left after everything else.
   const eventQuota = MAX_INJECTED_MEMORY_FILES - STATE_INJECTION_QUOTA;
-  const states = candidates.filter((entry) => entry.kind === "state");
+  const settledStates = candidates.filter((entry) => isSettled(entry, usage));
+  const states = candidates.filter((entry) => entry.kind === "state" && !settledStates.includes(entry));
   const events = candidates.filter((entry) => entry.kind !== "state");
   const topStates = states.slice(0, STATE_INJECTION_QUOTA);
   const topEvents = events.slice(0, eventQuota);
@@ -1589,7 +1815,13 @@ export function buildMemoryContext(settings: MemoryMdSettings, cwd: string): str
       if (filled >= shortfall) break;
     }
   }
+  for (const entry of settledStates) {
+    if (selectedPaths.size >= MAX_INJECTED_MEMORY_FILES) break;
+    selectedPaths.add(entry.path);
+  }
   const memories = candidates.filter((entry) => selectedPaths.has(entry.path));
+  // Expiry rides along after selection: a record still shown in this list is in use.
+  maybeExpireUnusedMemory(memoryDir, settings, new Set(memories.map((entry) => entry.id)));
   if (memories.length === 0) return "";
 
   // Enforce the systemPrompt.maxTokens budget (≈4 chars/token heuristic) on top of
@@ -1622,7 +1854,8 @@ export function buildMemoryContext(settings: MemoryMdSettings, cwd: string): str
 
   for (const entry of budgeted) {
     lines.push(`- ${entry.path} (@${entry.id})`);
-    lines.push(`  Kind: ${entry.kind}`);
+    const age = formatMemoryAge(entry.updated ?? entry.created);
+    lines.push(`  Kind: ${entry.kind}${age ? `, updated ${age}` : ""}`);
     lines.push(`  Description: ${entry.description}`);
     lines.push(`  Tags: ${entry.tags.join(", ") || "none"}`);
     lines.push("");

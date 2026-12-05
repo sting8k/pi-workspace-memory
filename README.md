@@ -68,6 +68,19 @@ relation.follow_up -> @event.next-investigation
 - **Supersedes** (manual compaction) — `supersedes: ["@a", "@b"]` validates every ID before touching disk, writes the distilled record, then marks each target `supersededBy`. Hiding is derived at read time: a record stays hidden only while its superseder exists, deleting the superseder resurrects it, and writing to a hidden record clears the marker.
 - **Pre-write dedup (state creates only)** — an ID-family match (`-v2`, `-final`, date suffix, …) routes to an overwrite; concept containment (one set contains the other) or a similar ID (all distinctive ID tokens of one appear in the other, ignoring the project name and tokens most states share, e.g. `arena` vs `arena-meta`) rejects with a hint naming up to 3 similar records. `forceCreate: true` or a non-empty `supersedes` bypasses both. Events are never deduped.
 - **Dated state IDs refused** — dates belong to events; the error suggests `kind: "event"` or `forceCreate: true`.
+- **Lifespan (states)** — a new state must say `lifespan: "standing"` (true until someone changes it: rules, preferences, architecture, environment) or `"working"` (true while the work is in flight: progress, plan, spec, handoff). An overwrite keeps the stored value. States written before this field existed have none and are treated as standing.
+- **Record age** — the injected list, `memory_read`, list mode and search results show when each record was last updated (`updated 113d ago`).
+
+### What gets removed automatically
+
+Nothing is removed for being old. The clock is the project's own *write-days*: days on which that project wrote memory. A project nobody opens does not age, and expiry only runs for the project a session is opened in.
+
+- **Superseded records** are deleted `pruneAfterDays` (default 14) after they were marked, in every project (checked once a day).
+- **A working state** not written or read for 5 write-days gives up its reserved slot in the injected list; it stays readable and searchable, and a rewrite makes it current again.
+- **Events and working states** are deleted when all of these hold: the project wrote memory on 8 days since the record was last written or read (`memory_read`, or shown in a search result); `pruneAfterDays` more calendar days have passed; the record is not in the injected list; and no live record points at it through a relation.
+- **Standing states** are never removed automatically.
+
+Reads are kept in `.usage.json` next to the records. Tracking starts the day a project is first seen by this version, and that day counts as a touch of every record, so nothing expires before the project has 8 further write-days. Every removal is logged in `.pruned.log`. `pruneAfterDays: 0` turns all of it off.
 
 `memory_search` hides superseded records by default (`includeSuperseded: true` to list them); list mode (no query) shows records newest first, `limit` (default 50, max 200) per `page` with a ready-to-copy next-page call, and on page 1 appends up to 5 cluster warnings — state records sharing a concept with 4+ members, never events — each with a ready-to-copy merge call. `memory_read` reads hidden records and appends a supersede note. In full and knowledge views it also lists "Referenced by": live records whose relations point at this one, grouped by relation name (up to 20). The catalog rebuilds entirely from frontmatter; no migration needed.
 
