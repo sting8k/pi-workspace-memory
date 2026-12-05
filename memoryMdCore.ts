@@ -153,12 +153,13 @@ export function recordProjectOrigin(memoryDir: string, cwd: string, statDir: Sta
   }
 }
 
-/** False when the workspace root cannot be stat'ed (deleted or renamed away under a running session). */
-export function workspaceRootExists(cwd: string, statDir: StatFolder = statFolder): boolean {
+/** The workspace root when it cannot be stat'ed (deleted or renamed away, or a worktree's moved main checkout), else null. */
+export function missingWorkspaceRoot(cwd: string, statDir: StatFolder = statFolder): string | null {
+  const root = findWorkspaceRoot(cwd);
   try {
-    return statDir(findWorkspaceRoot(cwd)) !== null;
+    return statDir(root) === null ? root : null;
   } catch {
-    return false;
+    return root;
   }
 }
 

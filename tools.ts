@@ -21,6 +21,7 @@ import {
   markRecordSuperseded,
   memoryFileFromCatalogEntry,
   memoryTimestamp,
+  missingWorkspaceRoot,
   normalizeMemoryConcepts,
   noteMemoryRead,
   parseMemoryFacts,
@@ -33,7 +34,6 @@ import {
   supersededByExists,
   upsertMemoryCatalog,
   validateMemoryContent,
-  workspaceRootExists,
   writeMemoryFile,
 } from "./memoryMdCore.js";
 import { searchMemoryFiles } from "./search-engine.js";
@@ -561,8 +561,11 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
       try {
         assertFieldLengths(description, summary);
         // Auto-init: the first write in a project creates records/.
-        if (!fs.existsSync(memoryDir) && !workspaceRootExists(ctx.cwd)) {
-          throw new Error("the project folder no longer exists, so no new project memory is started for it");
+        const missingRoot = fs.existsSync(memoryDir) ? null : missingWorkspaceRoot(ctx.cwd);
+        if (missingRoot) {
+          throw new Error(
+            `the workspace root ${missingRoot} does not exist, so no new project memory is started for it (in a linked git worktree whose main checkout moved, run \`git worktree repair\`)`,
+          );
         }
         const initialized = ensureProjectMemoryInitialized(memoryDir);
         if (initialized) recordProjectOrigin(memoryDir, ctx.cwd);

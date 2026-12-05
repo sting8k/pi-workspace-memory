@@ -46,6 +46,7 @@ Tradeoffs accepted:
 - Two clones of one repo with the same folder name, both on disk, shared memory before and now get separate memory.
 - A directory two live folders shared before this existed goes to whichever opens first.
 - A session still running in a folder after it was renamed away keeps its memory until the renamed folder is opened (the record still names the old path); after that it finds none, and `memory_write` there is refused instead of creating a directory nobody owns.
+- A linked worktree whose main checkout was moved maps to the old, missing root: `memory_write` there is refused (the message names the root) until `git worktree repair` points it at the new path.
 - `mv app app-old; mkdir app` leaves the memory with the path `app`.
 - A folder on an unmounted disk counts as gone, so a same-name folder elsewhere takes its memory by name.
 - Moves to another disk, restores from backup and filesystems without creation time (overlayfs) are not followed; the memory is taken by name when the old folder is gone.
