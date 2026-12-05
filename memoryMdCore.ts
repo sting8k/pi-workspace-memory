@@ -3,10 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { parseFrontmatter, stringifyFrontmatter } from "./frontmatter.js";
 import type {
-  ConceptAliasResult,
-  ConceptDictionary,
-  ConceptDuplicateHint,
-  ConceptNormalizationAudit,
   MemoryFactValue,
   MemoryFile,
   MemoryFrontmatter,
@@ -311,8 +307,7 @@ export const MEMORY_FACTS_END = "<!-- /memory:facts -->";
 const MEMORY_KEY_PATTERN = /^[a-z][a-z0-9_.-]*$/;
 const MEMORY_RECORDS_DIR = "records";
 const MEMORY_CATALOG_FILE = ".catalog.json";
-const MEMORY_CATALOG_VERSION = 6;
-const CONCEPT_DICTIONARY_FILE = ".concepts.json";
+const MEMORY_CATALOG_VERSION = 7;
 
 export interface MemoryCatalogEntry {
   path: string;
@@ -320,7 +315,6 @@ export interface MemoryCatalogEntry {
   kind: MemoryKind;
   description: string;
   summary?: string;
-  concepts: string[];
   claims: string[];
   sensitive?: boolean;
   lifespan?: MemoryLifespan;
@@ -361,15 +355,8 @@ function catalogPath(memoryDir: string): string {
   return path.join(memoryDir, MEMORY_CATALOG_FILE);
 }
 
-function conceptDictionaryPath(memoryDir: string): string {
-  return path.join(memoryDir, CONCEPT_DICTIONARY_FILE);
-}
-
-function emptyConceptAudit(): ConceptNormalizationAudit {
-  return { canonical: [], resolvedAliases: {}, registered: [], possibleDuplicates: [], warnings: [] };
-}
-
-export function normalizeConceptLabel(label: string): string {
+/** One label spelling: lower case, no accents, non-alphanumerics to hyphens. */
+export function normalizeLabel(label: string): string {
   return label
     .trim()
     .normalize("NFKD")
@@ -382,189 +369,16 @@ export function normalizeConceptLabel(label: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-function uniqueSorted(values: Iterable<string>): string[] {
-  return Array.from(new Set(values)).sort((a, b) => a.localeCompare(b));
-}
-
-function sanitizeConceptDictionary(value: unknown): ConceptDictionary {
-  const input = (value && typeof value === "object" ? value : {}) as Partial<ConceptDictionary>;
-  const concepts = new Set<string>();
-  for (const concept of Array.isArray(input.concepts) ? input.concepts : []) {
-    const normalized = normalizeConceptLabel(concept);
-    if (normalized) concepts.add(normalized);
+/**
+ * One label field. New records store labels in `tags` only; `concepts` exists on records written before
+ * that and is read together with them, so nothing findable before stops being findable.
+ */
+export function foldLabels(tags?: string[], concepts?: string[]): string[] {
+  const labels: string[] = [];
+  for (const label of [...(tags ?? []), ...(concepts ?? [])]) {
+    if (label && !labels.includes(label)) labels.push(label);
   }
-
-  const aliases: Record<string, string> = {};
-  const inputAliases = input.aliases && typeof input.aliases === "object" ? input.aliases : {};
-  for (const [alias, target] of Object.entries(inputAliases)) {
-    const normalizedAlias = normalizeConceptLabel(alias);
-    const normalizedTarget = normalizeConceptLabel(String(target));
-    if (!normalizedAlias || !normalizedTarget || normalizedAlias === normalizedTarget) continue;
-    concepts.add(normalizedTarget);
-    aliases[normalizedAlias] = normalizedTarget;
-  }
-
-  return { version: 1, concepts: uniqueSorted(concepts), aliases: Object.fromEntries(Object.entries(aliases).sort()) };
-}
-
-function writeConceptDictionary(memoryDir: string, dictionary: ConceptDictionary): void {
-  fs.mkdirSync(memoryDir, { recursive: true });
-  const target = conceptDictionaryPath(memoryDir);
-  const tmp = `${target}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(dictionary, null, 2)}\n`);
-  fs.renameSync(tmp, target);
-}
-
-export function rebuildConceptDictionary(memoryDir: string): ConceptDictionary {
-  if (!fs.existsSync(memoryDir)) return { version: 1, concepts: [], aliases: {} };
-  const concepts = new Set<string>();
-  for (const filePath of listMemoryFiles(memoryDir)) {
-    const memory = readMemoryFile(filePath);
-    if (!memory) continue;
-    for (const concept of memory.frontmatter.concepts ?? []) {
-      const normalized = normalizeConceptLabel(concept);
-      if (normalized) concepts.add(normalized);
-    }
-  }
-
-  const dictionary: ConceptDictionary = { version: 1, concepts: uniqueSorted(concepts), aliases: {} };
-  writeConceptDictionary(memoryDir, dictionary);
-  return dictionary;
-}
-
-export function getConceptDictionary(memoryDir: string): ConceptDictionary {
-  try {
-    return sanitizeConceptDictionary(JSON.parse(fs.readFileSync(conceptDictionaryPath(memoryDir), "utf-8")));
-  } catch {
-    return rebuildConceptDictionary(memoryDir);
-  }
-}
-
-function editDistance(a: string, b: string): number {
-  const previous = Array.from({ length: b.length + 1 }, (_, index) => index);
-  for (let i = 1; i <= a.length; i++) {
-    let prevDiagonal = previous[0];
-    previous[0] = i;
-    for (let j = 1; j <= b.length; j++) {
-      const saved = previous[j];
-      previous[j] = Math.min(previous[j] + 1, previous[j - 1] + 1, prevDiagonal + (a[i - 1] === b[j - 1] ? 0 : 1));
-      prevDiagonal = saved;
-    }
-  }
-  return previous[b.length];
-}
-
-function conceptSimilarity(a: string, b: string): number {
-  if (!a || !b) return 0;
-  return 1 - editDistance(a, b) / Math.max(a.length, b.length);
-}
-
-function possibleDuplicateHints(concept: string, candidates: string[]): ConceptDuplicateHint[] {
-  return candidates
-    .map((candidate) => ({ concept, candidate, score: Number(conceptSimilarity(concept, candidate).toFixed(2)) }))
-    .filter((hint) => hint.score >= 0.82 && hint.score < 1)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 3);
-}
-
-function resolveConcept(dictionary: ConceptDictionary, concept: string): { canonical: string; alias?: string } | null {
-  const normalized = normalizeConceptLabel(concept);
-  if (!normalized) return null;
-  if (dictionary.aliases[normalized]) return { canonical: dictionary.aliases[normalized], alias: normalized };
-  if (normalized.endsWith("s")) {
-    const singular = normalized.slice(0, -1);
-    if (dictionary.aliases[singular]) return { canonical: dictionary.aliases[singular], alias: normalized };
-    if (dictionary.concepts.includes(singular)) return { canonical: singular, alias: normalized };
-  }
-  if (dictionary.concepts.includes(normalized)) return { canonical: normalized };
-  return { canonical: normalized };
-}
-
-function conceptHygieneBlockWarning(concept: string, normalized: string): string | null {
-  if (/^(?=.*[a-f])[0-9a-f]{7,40}$/.test(normalized)) {
-    return `Concept "${concept}" looks like a hash; move it into facts instead of concepts.`;
-  }
-  if (/\d{4}-\d{2}-\d{2}/.test(normalized) || /(?:^|\D)\d{8}(?:\D|$)/.test(normalized)) {
-    return `Concept "${concept}" looks like a date; move it into facts or tags instead of concepts.`;
-  }
-  if (/^[0-9][0-9.-]*$/.test(normalized)) {
-    return `Concept "${concept}" looks like a number; move it into facts or tags instead of concepts.`;
-  }
-  return null;
-}
-
-export function normalizeMemoryConcepts(
-  memoryDir: string,
-  concepts?: string[],
-): { concepts?: string[]; audit: ConceptNormalizationAudit } {
-  const audit = emptyConceptAudit();
-  if (!concepts?.length) return { audit };
-
-  const dictionary = getConceptDictionary(memoryDir);
-  const knownBefore = new Set(dictionary.concepts);
-  const canonical = new Set<string>();
-
-  for (const concept of concepts) {
-    const normalized = normalizeConceptLabel(concept);
-    if (!normalized) continue;
-    const blockedWarning = conceptHygieneBlockWarning(concept, normalized);
-    if (blockedWarning) {
-      audit.warnings.push(blockedWarning);
-      continue;
-    }
-    if (normalized.split("-").length >= 6) {
-      audit.warnings.push(`Concept "${concept}" looks like a sentence; prefer capturing it as a claim.`);
-    }
-    const resolved = resolveConcept(dictionary, concept);
-    if (!resolved) continue;
-    canonical.add(resolved.canonical);
-    if (resolved.alias) audit.resolvedAliases[normalized] = resolved.canonical;
-    if (!knownBefore.has(resolved.canonical)) {
-      audit.registered.push(resolved.canonical);
-      audit.possibleDuplicates.push(...possibleDuplicateHints(resolved.canonical, dictionary.concepts));
-      dictionary.concepts.push(resolved.canonical);
-      knownBefore.add(resolved.canonical);
-    }
-  }
-
-  dictionary.concepts = uniqueSorted(dictionary.concepts);
-  if (audit.registered.length > 0 || Object.keys(audit.resolvedAliases).length > 0)
-    writeConceptDictionary(memoryDir, dictionary);
-  audit.canonical = uniqueSorted(canonical);
-  audit.registered = uniqueSorted(audit.registered);
-  return { concepts: audit.canonical, audit };
-}
-
-export function addConceptAlias(memoryDir: string, alias: string, canonical: string): ConceptAliasResult {
-  const normalizedAlias = normalizeConceptLabel(alias);
-  const normalizedCanonical = normalizeConceptLabel(canonical);
-  if (!normalizedAlias || !normalizedCanonical) {
-    return { ok: false, error: "alias and canonical must be non-empty concept labels" };
-  }
-  if (normalizedAlias === normalizedCanonical) {
-    return { ok: false, error: "alias must differ from the canonical concept" };
-  }
-
-  const dictionary = getConceptDictionary(memoryDir);
-  const resolvedCanonical = dictionary.aliases[normalizedCanonical] ?? normalizedCanonical;
-  if (!dictionary.concepts.includes(resolvedCanonical)) {
-    return { ok: false, error: `canonical concept not found in dictionary: ${normalizedCanonical}` };
-  }
-  if (Object.values(dictionary.aliases).includes(normalizedAlias)) {
-    return { ok: false, error: `alias is the canonical of another alias in use: ${normalizedAlias}` };
-  }
-  if (dictionary.aliases[normalizedAlias] === resolvedCanonical) {
-    return { ok: true, alias: normalizedAlias, canonical: resolvedCanonical };
-  }
-  if (dictionary.aliases[normalizedAlias]) {
-    return { ok: false, error: `alias already maps to ${dictionary.aliases[normalizedAlias]}` };
-  }
-
-  const converted = dictionary.concepts.includes(normalizedAlias);
-  if (converted) dictionary.concepts = dictionary.concepts.filter((concept) => concept !== normalizedAlias);
-  dictionary.aliases[normalizedAlias] = resolvedCanonical;
-  writeConceptDictionary(memoryDir, dictionary);
-  return { ok: true, alias: normalizedAlias, canonical: resolvedCanonical, converted };
+  return labels;
 }
 
 function isMemoryFactValue(value: unknown): value is MemoryFactValue {
@@ -730,15 +544,8 @@ function pushListSection(lines: string[], title: string, values?: string[]): voi
 }
 
 export function formatMemoryRead(memory: MemoryFile, view: MemoryReadView = "full"): string {
-  const {
-    id,
-    kind,
-    description = "No description",
-    tags = [],
-    summary,
-    concepts = [],
-    claims = [],
-  } = memory.frontmatter;
+  const { id, kind, description = "No description", tags, summary, concepts, claims = [] } = memory.frontmatter;
+  const labels = foldLabels(tags, concepts);
   const lines = [
     `# ${description}`,
     "",
@@ -747,18 +554,16 @@ export function formatMemoryRead(memory: MemoryFile, view: MemoryReadView = "ful
     ...(memory.frontmatter.updated
       ? [`Updated: ${memory.frontmatter.updated.slice(0, 10)} (${formatMemoryAge(memory.frontmatter.updated)})`]
       : []),
-    `Tags: ${tags.join(", ") || "none"}`,
+    `Tags: ${labels.join(", ") || "none"}`,
   ];
   // summary: enough to decide whether this is the record you want.
   if (view === "summary") {
     if (summary) lines.push("", "## Summary", summary);
-    pushListSection(lines, "Concepts", concepts);
     return `${lines.join("\n")}\n`;
   }
-  // full: everything stored. Summary, concepts and claims live in frontmatter, so they go ahead of the
-  // body; records written before the summary moved out of the body still open with it.
+  // full: everything stored. Summary and claims live in frontmatter, so they go ahead of the body;
+  // records written before the summary moved out of the body still open with it.
   if (summary && !memory.content.startsWith(`# ${summary}`)) lines.push("", "## Summary", summary);
-  pushListSection(lines, "Concepts", concepts);
   pushListSection(lines, "Claims", claims);
   return memory.content ? [...lines, "", memory.content].join("\n") : `${lines.join("\n")}\n`;
 }
@@ -1025,11 +830,10 @@ function catalogEntryFromMemory(memoryDir: string, filePath: string): MemoryCata
     kind: memory.frontmatter.kind,
     description: memory.frontmatter.description ?? "No description",
     summary: memory.frontmatter.summary,
-    concepts: memory.frontmatter.concepts ?? [],
     claims: memory.frontmatter.claims ?? [],
     sensitive: memory.frontmatter.sensitive || undefined,
     lifespan: memory.frontmatter.lifespan,
-    tags: memory.frontmatter.tags ?? [],
+    tags: foldLabels(memory.frontmatter.tags, memory.frontmatter.concepts),
     created: memory.frontmatter.created,
     updated: memory.frontmatter.updated,
     supersededBy: memory.frontmatter.supersededBy,
@@ -1390,13 +1194,13 @@ export function expireUnusedMemory(
   const usage = getMemoryUsage(memoryDir, catalog);
   const live = filterSupersededEntries(memoryDir, catalog);
   const cutoff = now - pruneAfterDays * 24 * 60 * 60 * 1000;
-  const candidates = new Map<string, ExpiredRecordInfo & { concepts: string[] }>();
+  const candidates = new Map<string, ExpiredRecordInfo>();
   for (const entry of live) {
     if (entry.kind === "state" && entry.lifespan !== "working") continue;
     if (injectedIds.has(entry.id)) continue;
     const unusedSince = idleWriteDays(entry, usage)[EXPIRE_AFTER_WRITE_DAYS - 1];
     if (!unusedSince || Date.parse(unusedSince) >= cutoff) continue;
-    candidates.set(entry.id, { id: entry.id, path: entry.path, unusedSince, concepts: entry.concepts });
+    candidates.set(entry.id, { id: entry.id, path: entry.path, unusedSince });
   }
   if (candidates.size === 0) return [];
 
@@ -1418,7 +1222,7 @@ export function expireUnusedMemory(
     }
   }
 
-  const expired: Array<ExpiredRecordInfo & { concepts: string[] }> = [];
+  const expired: ExpiredRecordInfo[] = [];
   for (const info of candidates.values()) {
     try {
       fs.rmSync(path.join(memoryDir, info.path), { force: true });
@@ -1431,10 +1235,6 @@ export function expireUnusedMemory(
   if (expired.length === 0) return [];
   writeMemoryUsage(memoryDir, usage);
   rebuildMemoryCatalog(memoryDir);
-  reconcileConceptDictionary(
-    memoryDir,
-    expired.flatMap((info) => info.concepts),
-  );
   appendPrunedLog(
     memoryDir,
     expired.map((info) => ({ id: info.id, path: info.path, why: `expired=unused\tunusedSince=${info.unusedSince}` })),
@@ -1689,43 +1489,10 @@ export function removeMemoryCatalogEntry(memoryDir: string, filePath: string): v
   writeMemoryCatalog(memoryDir, entries);
 }
 
-export function reconcileConceptDictionary(memoryDir: string, removableConcepts: string[] = []): ConceptDictionary {
-  const existing = getConceptDictionary(memoryDir);
-  const activeConcepts = new Set<string>();
-  for (const filePath of listMemoryFiles(memoryDir)) {
-    const memory = readMemoryFile(filePath);
-    for (const concept of memory?.frontmatter.concepts ?? []) {
-      const normalized = normalizeConceptLabel(concept);
-      if (normalized) activeConcepts.add(normalized);
-    }
-  }
-
-  const aliasTargets = new Set(
-    Object.values(existing.aliases)
-      .map((target) => normalizeConceptLabel(target))
-      .filter(Boolean),
-  );
-  const removable = new Set(removableConcepts.map((concept) => normalizeConceptLabel(concept)).filter(Boolean));
-  const concepts = new Set<string>(existing.concepts.map((concept) => normalizeConceptLabel(concept)).filter(Boolean));
-  for (const concept of activeConcepts) concepts.add(concept);
-  for (const concept of aliasTargets) concepts.add(concept);
-  for (const concept of removable) {
-    if (!activeConcepts.has(concept) && !aliasTargets.has(concept)) concepts.delete(concept);
-  }
-
-  const dictionary: ConceptDictionary = {
-    version: 1,
-    concepts: uniqueSorted(concepts),
-    aliases: existing.aliases,
-  };
-  writeConceptDictionary(memoryDir, dictionary);
-  return dictionary;
-}
-
 export function deleteMemoryFile(
   memoryDir: string,
   pathOrId: string,
-): { id: string; path: string; dictionary: ConceptDictionary; unhidden: string[] } {
+): { id: string; path: string; unhidden: string[] } {
   const filePath = resolveMemoryFile(memoryDir, pathOrId);
   const memory = readMemoryFile(filePath);
   if (!memory?.frontmatter.id || !memory.frontmatter.kind) throw new Error(`Memory file not found: ${pathOrId}`);
@@ -1734,13 +1501,7 @@ export function deleteMemoryFile(
   // Reconcile: any record pointing at the deleted id is resurrected (natural undo of
   // supersedes) by clearing its marker.
   const unhidden = clearSupersededMarkers(memoryDir, memory.frontmatter.id);
-  const dictionary = reconcileConceptDictionary(memoryDir, memory.frontmatter.concepts ?? []);
-  return {
-    id: memory.frontmatter.id,
-    path: path.relative(memoryDir, filePath),
-    dictionary,
-    unhidden,
-  };
+  return { id: memory.frontmatter.id, path: path.relative(memoryDir, filePath), unhidden };
 }
 /**
  * Memory context

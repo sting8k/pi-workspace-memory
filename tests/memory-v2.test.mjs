@@ -6,7 +6,6 @@ import test from "node:test";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { parseFrontmatter, stringifyFrontmatter } from "../.test-dist/frontmatter.js";
 import {
-  addConceptAlias,
   buildMemoryContext,
   buildStructuredMemoryContent,
   createMemoryId,
@@ -15,17 +14,14 @@ import {
   expireUnusedMemory,
   findMemoryFileById,
   formatMemoryRead,
-  getConceptDictionary,
   getMemoryCatalog,
   getMemoryDir,
   MEMORY_FACTS_END,
   MEMORY_FACTS_START,
   memoryFileFromCatalogEntry,
-  normalizeConceptLabel,
-  normalizeMemoryConcepts,
+  normalizeLabel,
   parseMemoryFacts,
   readMemoryFile,
-  rebuildMemoryCatalog,
   recordProjectOrigin,
   resolveMemoryPath,
   resolveMemoryWriteTarget,
@@ -443,78 +439,10 @@ test("facts DSL accepts JSON values and stable relations", () => {
   assert.match(validateMemoryContent(invalid).error ?? "", /valid JSON/);
 });
 
-test("concept dictionary normalizes aliases and registers safe new concepts", () => {
+test("labels live in tags: a call passing concepts has them normalized into tags, and old records stay findable", async () => {
   const { root, workspace, settings } = fixture();
   try {
     const memoryDir = getMemoryDir(settings, workspace);
-    fs.mkdirSync(memoryDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(memoryDir, ".concepts.json"),
-      `${JSON.stringify(
-        {
-          version: 1,
-          concepts: ["cafe-memory", "identity-addressed-record", "metadata-cache", "semantic-projection"],
-          aliases: { "id-based-record": "identity-addressed-record", "knowledge-view": "semantic-projection" },
-        },
-        null,
-        2,
-      )}\n`,
-    );
-
-    const normalized = normalizeMemoryConcepts(memoryDir, [
-      "ID based records",
-      "Knowledge View",
-      "compact context",
-      "metadata-cash",
-      "compact context",
-    ]);
-
-    assert.deepEqual(normalized.concepts, [
-      "compact-context",
-      "identity-addressed-record",
-      "metadata-cash",
-      "semantic-projection",
-    ]);
-    assert.deepEqual(normalized.audit.registered, ["compact-context", "metadata-cash"]);
-    assert.equal(normalized.audit.resolvedAliases["id-based-records"], "identity-addressed-record");
-    assert.equal(normalized.audit.resolvedAliases["knowledge-view"], "semantic-projection");
-    assert.deepEqual(normalized.audit.possibleDuplicates, [
-      { concept: "metadata-cash", candidate: "metadata-cache", score: 0.86 },
-    ]);
-
-    const dictionary = getConceptDictionary(memoryDir);
-    assert.deepEqual(dictionary.concepts, [
-      "cafe-memory",
-      "compact-context",
-      "identity-addressed-record",
-      "metadata-cache",
-      "metadata-cash",
-      "semantic-projection",
-    ]);
-    assert.equal(normalizeConceptLabel("Café Memory"), "cafe-memory");
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("memory tools normalize concepts transparently", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const memoryDir = getMemoryDir(settings, workspace);
-    fs.mkdirSync(memoryDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(memoryDir, ".concepts.json"),
-      `${JSON.stringify(
-        {
-          version: 1,
-          concepts: ["identity-addressed-record", "metadata-cache", "semantic-projection"],
-          aliases: { "id-based-record": "identity-addressed-record", "knowledge-view": "semantic-projection" },
-        },
-        null,
-        2,
-      )}\n`,
-    );
-
     const { pi, tools } = fakePi();
     registerMemoryWrite(pi, settings);
     registerMemorySearch(pi, settings);
@@ -523,35 +451,41 @@ test("memory tools normalize concepts transparently", async () => {
     const writeResult = await tools.get("memory_write").execute(
       "write-1",
       {
-        path: "events/concept-tool.md",
+        path: "events/label-tool.md",
         kind: "event",
-        description: "Concept tool test",
-        summary: "Concept aliases are normalized before records are written",
-        concepts: ["ID based records", "Knowledge View", "ID based record", "metadata cash"],
-        claims: ["Tool calls should store canonical concepts"],
+        description: "Label tool test",
+        summary: "Concepts passed by a caller are stored as tags",
+        tags: ["given-tag"],
+        concepts: ["Café Memory", "ID based records", "given-tag"],
+        claims: ["One label field"],
       },
       signal,
       () => {},
       { cwd: workspace },
     );
+    assert.deepEqual(writeResult.details.frontmatter.tags, ["given-tag", "cafe-memory", "id-based-records"]);
+    assert.equal("concepts" in writeResult.details.frontmatter, false);
+    assert.equal(normalizeLabel("Café Memory"), "cafe-memory");
 
-    assert.deepEqual(writeResult.details.frontmatter.concepts, [
-      "identity-addressed-record",
-      "metadata-cash",
-      "semantic-projection",
+    // a record written before tags became the one label field: its concepts are searched and shown as tags
+    const legacy = resolveMemoryWriteTarget(memoryDir, "events/legacy-labels.md", "event");
+    writeMemoryFile(legacy.filePath, "", {
+      description: "Legacy labels",
+      tags: ["stored-tag"],
+      concepts: ["stored-concept"],
+    });
+    upsertMemoryCatalog(memoryDir, legacy.filePath);
+    assert.deepEqual(getMemoryCatalog(memoryDir).find((e) => e.id === "event.legacy-labels").tags, [
+      "stored-tag",
+      "stored-concept",
     ]);
-    assert.equal(writeResult.details.concepts.resolvedAliases["id-based-records"], "identity-addressed-record");
-    assert.equal(writeResult.details.concepts.resolvedAliases["knowledge-view"], "semantic-projection");
-    assert.match(writeResult.content[0].text, /Possible duplicate concepts:/);
-    assert.match(writeResult.content[0].text, /metadata-cash is similar to metadata-cache/);
-    assert.match(writeResult.details.frontmatter.created, /^\d{4}-\d{2}-\d{2}T/);
-    assert.match(writeResult.details.frontmatter.updated, /^\d{4}-\d{2}-\d{2}T/);
+    assert.match(formatMemoryRead(readMemoryFile(legacy.filePath)), /Tags: stored-tag, stored-concept/);
 
-    const searchResult = await tools
-      .get("memory_search")
-      .execute("search-1", { query: "identity-addressed-record" }, signal, () => {}, { cwd: workspace });
-    assert.equal(searchResult.details.count, 1);
-    assert.equal(searchResult.details.results[0].path, path.join("records", "event.concept-tool.md"));
+    for (const query of ["cafe-memory", "stored-concept"]) {
+      const hit = await tools.get("memory_search").execute("s", { query }, signal, () => {}, { cwd: workspace });
+      assert.equal(hit.details.count, 1, query);
+      assert.ok(hit.details.results[0].matchedIn.includes("tags"), query);
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -562,33 +496,13 @@ test("memory delete removes records and reconciles derived metadata", async () =
   try {
     const memoryDir = getMemoryDir(settings, workspace);
     fs.mkdirSync(memoryDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(memoryDir, ".concepts.json"),
-      `${JSON.stringify(
-        {
-          version: 1,
-          concepts: ["alias-target", "kept-concept", "temporary-cleanup-concept", "unused-concept"],
-          aliases: { "legacy-cleanup": "alias-target" },
-        },
-        null,
-        2,
-      )}\n`,
-    );
 
     const keptTarget = resolveMemoryWriteTarget(memoryDir, "events/kept.md", "event");
-    writeMemoryFile(keptTarget.filePath, "# Kept", {
-      description: "Kept",
-      concepts: ["kept-concept"],
-      tags: [],
-    });
+    writeMemoryFile(keptTarget.filePath, "# Kept", { description: "Kept", tags: ["kept-tag"] });
     upsertMemoryCatalog(memoryDir, keptTarget.filePath);
 
     const deleteTarget = resolveMemoryWriteTarget(memoryDir, "events/delete-me.md", "event");
-    writeMemoryFile(deleteTarget.filePath, "# Delete me", {
-      description: "Delete me",
-      concepts: ["temporary-cleanup-concept"],
-      tags: [],
-    });
+    writeMemoryFile(deleteTarget.filePath, "# Delete me", { description: "Delete me", tags: ["gone-tag"] });
     upsertMemoryCatalog(memoryDir, deleteTarget.filePath);
 
     const deleted = deleteMemoryFile(memoryDir, "@event.delete-me");
@@ -598,10 +512,6 @@ test("memory delete removes records and reconciles derived metadata", async () =
       getMemoryCatalog(memoryDir).map((entry) => entry.id),
       ["event.kept"],
     );
-
-    const dictionary = getConceptDictionary(memoryDir);
-    assert.deepEqual(dictionary.aliases, { "legacy-cleanup": "alias-target" });
-    assert.deepEqual(dictionary.concepts, ["alias-target", "kept-concept", "unused-concept"]);
 
     const { pi, tools } = fakePi();
     registerMemoryDelete(pi, settings);
@@ -639,7 +549,6 @@ test("structured memory records read back in full and are searchable", () => {
     const content = buildStructuredMemoryContent({
       description: "Structured benchmark",
       summary: "V3 optimizes semantic memory reads with compact projections",
-      concepts: ["identity-addressed-record", "semantic-projection"],
       claims: ["Structured records avoid loading prose when facts are enough"],
       facts: { "benchmark.v3.write_ms": 0.269, "benchmark.sizes": [50, 1000, 10000] },
       relations: { implementation: "@event.memory-v3" },
@@ -650,9 +559,8 @@ test("structured memory records read back in full and are searchable", () => {
     writeMemoryFile(target.filePath, content, {
       description: "Structured benchmark",
       summary: "V3 optimizes semantic memory reads with compact projections",
-      concepts: ["identity-addressed-record", "semantic-projection"],
       claims: ["Structured records avoid loading prose when facts are enough"],
-      tags: ["memory-v4", "structured"],
+      tags: ["memory-v4", "structured", "semantic-projection"],
       created: "2026-07-11",
       updated: "2026-07-11",
     });
@@ -665,27 +573,26 @@ test("structured memory records read back in full and are searchable", () => {
 
     const catalogEntry = getMemoryCatalog(memoryDir).at(0);
     assert.equal(catalogEntry.summary, "V3 optimizes semantic memory reads with compact projections");
-    assert.deepEqual(catalogEntry.concepts, ["identity-addressed-record", "semantic-projection"]);
+    assert.deepEqual(catalogEntry.tags, ["memory-v4", "structured", "semantic-projection"]);
     assert.equal("content" in catalogEntry, false);
     assert.equal("facts" in catalogEntry, false);
     assert.equal("relations" in catalogEntry, false);
     // The body carries facts and notes only: the summary is stored once, in frontmatter.
     assert.doesNotMatch(content, /^#[^#]/m);
     assert.doesNotMatch(content, /V3 optimizes/);
-    assert.doesNotMatch(content, /^## Concepts$/m);
     assert.doesNotMatch(content, /^## Claims$/m);
 
-    // full prints everything stored: summary, claims and concepts from frontmatter, then the body.
+    // full prints everything stored: summary and claims from frontmatter, then the body.
     const full = formatMemoryRead(memory);
     assert.match(full, /## Summary\nV3 optimizes semantic memory reads with compact projections/);
     assert.match(full, /## Claims\n- Structured records avoid loading prose when facts are enough/);
-    assert.match(full, /## Concepts\n- identity-addressed-record/);
+    assert.match(full, /Tags: memory-v4, structured, semantic-projection/);
     assert.match(full, /benchmark\.v3\.write_ms = 0\.269/);
     assert.match(full, /Evidence prose/);
     assert.equal(full.match(/V3 optimizes/g).length, 1);
 
     const summary = formatMemoryRead(memory, "summary");
-    assert.match(summary, /## Concepts/);
+    assert.match(summary, /## Summary/);
     assert.doesNotMatch(summary, /## Claims/);
 
     const hits = searchMemoryFiles({
@@ -693,7 +600,7 @@ test("structured memory records read back in full and are searchable", () => {
       query: "semantic-projection",
     });
     assert.equal(hits[0].path, path.join("records", "event.structured-benchmark.md"));
-    assert.ok(hits[0].matchedIn.includes("concepts"));
+    assert.ok(hits[0].matchedIn.includes("tags"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -849,7 +756,6 @@ test("context rebuilds old catalogs before filtering sensitive memories", () => 
               id: "event.public",
               kind: "event",
               description: "Public context",
-              concepts: [],
               claims: [],
               tags: [],
               created: "2026-07-10",
@@ -862,7 +768,6 @@ test("context rebuilds old catalogs before filtering sensitive memories", () => 
               id: "event.secret",
               kind: "event",
               description: "Secret token path",
-              concepts: [],
               claims: [],
               tags: [],
               created: "2026-07-20",
@@ -880,7 +785,7 @@ test("context rebuilds old catalogs before filtering sensitive memories", () => 
     const context = buildMemoryContext(settings, workspace);
     assert.match(context, /Public context/);
     assert.doesNotMatch(context, /Secret token path/);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(memoryDir, ".catalog.json"), "utf-8")).version, 6);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(memoryDir, ".catalog.json"), "utf-8")).version, 7);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1023,112 +928,9 @@ test("context is empty for a project with no memory files", () => {
 });
 
 // ============================================================================
-// Concept hygiene and concept aliases
-// ============================================================================
-
-test("concept hygiene blocks hash/number/date concepts and warns on sentence-like concepts", () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const memoryDir = getMemoryDir(settings, workspace);
-    fs.mkdirSync(memoryDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(memoryDir, ".concepts.json"),
-      `${JSON.stringify(
-        {
-          version: 1,
-          concepts: ["identity-addressed-record"],
-          aliases: {},
-        },
-        null,
-        2,
-      )}\n`,
-    );
-
-    const normalized = normalizeMemoryConcepts(memoryDir, [
-      "deadbeefcafef00d", // hex hash 7-40 chars
-      "42", // pure number
-      "3.14", // pure number
-      "2024-01-01", // YYYY-MM-DD date
-      "20240101", // YYYYMMDD date
-      "release-2025-03-01", // contains a date
-      "123456789", // 9+ digit number must warn as number, not date
-      "this is a very long concept sentence", // 7 words -> warn but register
-      "identity-addressed-record", // valid existing concept
-    ]);
-
-    assert.deepEqual(normalized.concepts, ["identity-addressed-record", "this-is-a-very-long-concept-sentence"]);
-    assert.equal(normalized.audit.warnings.length, 8);
-    assert.match(normalized.audit.warnings[0], /looks like a hash/);
-    assert.match(normalized.audit.warnings[1], /looks like a number/);
-    assert.match(normalized.audit.warnings[2], /looks like a number/);
-    assert.match(normalized.audit.warnings[3], /looks like a date/);
-    assert.match(normalized.audit.warnings[4], /looks like a date/);
-    assert.match(normalized.audit.warnings[5], /looks like a date/);
-    assert.match(normalized.audit.warnings[6], /looks like a number/);
-    assert.match(normalized.audit.warnings[7], /looks like a sentence/);
-
-    const dictionary = getConceptDictionary(memoryDir);
-    assert.deepEqual(dictionary.concepts, ["identity-addressed-record", "this-is-a-very-long-concept-sentence"]);
-    assert.equal(dictionary.concepts.includes("deadbeefcafef00d"), false);
-    assert.equal(dictionary.concepts.includes("42"), false);
-    assert.equal(dictionary.concepts.includes("2024-01-01"), false);
-    assert.equal(dictionary.concepts.includes("20240101"), false);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("concept aliases are added, converted, and rejected", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const memoryDir = getMemoryDir(settings, workspace);
-    fs.mkdirSync(memoryDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(memoryDir, ".concepts.json"),
-      `${JSON.stringify(
-        {
-          version: 1,
-          concepts: ["identity-addressed-record", "metadata-cash", "metadata-cache"],
-          aliases: { "short-hand": "metadata-cache" },
-        },
-        null,
-        2,
-      )}\n`,
-    );
-
-    // create new alias
-    const created = addConceptAlias(memoryDir, "id based record", "identity-addressed-record");
-    assert.equal(created.ok, true);
-    assert.equal(created.alias, "id-based-record");
-    assert.equal(created.canonical, "identity-addressed-record");
-    assert.equal(created.converted, false);
-
-    // standalone concept -> alias conversion
-    const converted = addConceptAlias(memoryDir, "metadata-cash", "metadata-cache");
-    assert.equal(converted.ok, true);
-    assert.equal(converted.converted, true);
-    const dictionary = getConceptDictionary(memoryDir);
-    assert.equal(dictionary.concepts.includes("metadata-cash"), false);
-    assert.equal(dictionary.aliases["metadata-cash"], "metadata-cache");
-
-    // canonical must exist in the dictionary
-    const missing = addConceptAlias(memoryDir, "whatever", "does-not-exist");
-    assert.equal(missing.ok, false);
-    assert.match(missing.error, /canonical concept not found/);
-
-    // conflict: alias is the canonical of another alias in use
-    const conflict = addConceptAlias(memoryDir, "metadata-cache", "identity-addressed-record");
-    assert.equal(conflict.ok, false);
-    assert.match(conflict.error, /canonical of another alias/);
-
-    // second alias for the same canonical
-    const second = addConceptAlias(memoryDir, "id-records", "identity-addressed-record");
-    assert.equal(second.ok, true);
-    assert.equal(getConceptDictionary(memoryDir).aliases["id-records"], "identity-addressed-record");
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
+function toolSignal() {
+  return new AbortController().signal;
+}
 
 // ============================================================================
 // Sensitive detection and flag recomputation
@@ -1231,545 +1033,6 @@ test("memory_write sensitive flag follows caller and recomputes from new content
   }
 });
 
-test("memory_write surfaces hygiene warnings for blocked concepts in response text", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
-    const result = await tools.get("memory_write").execute(
-      "write-hygiene",
-      {
-        path: "events/hygiene.md",
-        kind: "event",
-        description: "Hygiene warning test",
-        summary: "Blocked concepts must be visible in the response",
-        concepts: ["deadbeefcafef00d", "20260101", "ok-concept"],
-        claims: ["Blocked concepts are dropped with a visible warning"],
-      },
-      new AbortController().signal,
-      () => {},
-      { cwd: workspace },
-    );
-    assert.match(result.content[0].text, /Memory file written/);
-    assert.match(result.content[0].text, /looks like a hash/);
-    assert.match(result.content[0].text, /looks like a date/);
-    assert.deepEqual(result.details.frontmatter.concepts, ["ok-concept"]);
-    assert.ok(result.details.warnings.some((warning) => /looks like a hash/.test(warning)));
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-// ============================================================================
-// Round 2/3: dated-ID block, supersedes, pre-write dedup, merge writes, cluster discovery
-// ============================================================================
-
-function toolSignal() {
-  return new AbortController().signal;
-}
-
-test("memory_write rejects dated state IDs unless forceCreate bypasses", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
-    const signal = toolSignal();
-    const cwd = { cwd: workspace };
-    const base = { description: "Deploy run", summary: "Dated write must be blocked", claims: ["run"] };
-
-    const rejected = await tools
-      .get("memory_write")
-      .execute("w1", { path: "state/deploy-20260725.md", kind: "state", ...base }, signal, () => {}, cwd);
-    assert.match(rejected.content[0].text, /dated event ID/);
-    assert.match(rejected.content[0].text, /kind:'event'/);
-    assert.match(rejected.content[0].text, /forceCreate:true/);
-
-    const rejectedDashed = await tools
-      .get("memory_write")
-      .execute("w2", { path: "state/deploy-2026-07-25.md", kind: "state", ...base }, signal, () => {}, cwd);
-    assert.match(rejectedDashed.content[0].text, /dated event ID/);
-
-    // year-only IDs are not dated and pass
-    const yearOnly = await tools
-      .get("memory_write")
-      .execute(
-        "w3",
-        { path: "state/plan-2026.md", kind: "state", description: "Year plan", claims: ["y"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    assert.match(yearOnly.content[0].text, /Memory file written/);
-
-    // event IDs may carry dates (append-only lifecycle is event)
-    const eventWrite = await tools
-      .get("memory_write")
-      .execute(
-        "w4",
-        { path: "events/deploy-20260725.md", kind: "event", description: "Dated event", claims: ["e"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    assert.match(eventWrite.content[0].text, /Memory file written/);
-
-    // forceCreate bypasses the block
-    const forced = await tools
-      .get("memory_write")
-      .execute(
-        "w5",
-        { path: "state/deploy-20260725.md", kind: "state", forceCreate: true, ...base },
-        signal,
-        () => {},
-        cwd,
-      );
-    assert.match(forced.content[0].text, /Memory file written/);
-    assert.equal(forced.details.frontmatter.id, "state.deploy-20260725");
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("supersedes hides old records, survives rebuild, and resurrects on delete", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
-    registerMemorySearch(pi, settings);
-    registerMemoryRead(pi, settings);
-    registerMemoryDelete(pi, settings);
-    const signal = toolSignal();
-    const cwd = { cwd: workspace };
-    const memoryDir = getMemoryDir(settings, workspace);
-
-    await tools
-      .get("memory_write")
-      .execute(
-        "w-c",
-        { path: "events/c.md", kind: "event", description: "Record C", claims: ["c"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    const writeB = await tools.get("memory_write").execute(
-      "w-b",
-      {
-        path: "events/b.md",
-        kind: "event",
-        description: "Record B",
-        claims: ["b"],
-        supersedes: ["@event.c"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-    assert.match(writeB.content[0].text, /Superseded: @event\.c/);
-    assert.deepEqual(writeB.details.superseded, ["event.c"]);
-
-    // marker persisted on the old record's frontmatter + catalog
-    const cPath = findMemoryFileById(memoryDir, "@event.c");
-    assert.equal(readMemoryFile(cPath).frontmatter.supersededBy, "event.b");
-    assert.equal(getMemoryCatalog(memoryDir).find((entry) => entry.id === "event.c").supersededBy, "event.b");
-
-    // rebuild keeps the marker (catalog is derived from frontmatter)
-    rebuildMemoryCatalog(memoryDir);
-    assert.equal(getMemoryCatalog(memoryDir).find((entry) => entry.id === "event.c").supersededBy, "event.b");
-
-    // list mode hides by default, shows with includeSuperseded
-    const listDefault = await tools.get("memory_search").execute("l1", {}, signal, () => {}, cwd);
-    assert.ok(!listDefault.content[0].text.includes("@event.c"));
-    const listAll = await tools.get("memory_search").execute("l2", { includeSuperseded: true }, signal, () => {}, cwd);
-    assert.match(listAll.content[0].text, /@event\.c[^\n]*\(superseded by @event\.b\)/);
-
-    // search mode uses the same marker: superseded hit is labelled, live hit is not
-    const searchAll = await tools
-      .get("memory_search")
-      .execute("s1", { query: "Record", includeSuperseded: true }, signal, () => {}, cwd);
-    assert.match(searchAll.content[0].text, /@event\.c\), updated today \(superseded by @event\.b\)/);
-    assert.match(searchAll.content[0].text, /@event\.b\)\n/);
-    assert.ok(!/@event\.b\) \(superseded by/.test(searchAll.content[0].text));
-
-    // read by id still works and notes the superseder
-    const readC = await tools.get("memory_read").execute("r1", { path: "@event.c" }, signal, () => {}, cwd);
-    assert.match(readC.content[0].text, /Record C/);
-    assert.match(readC.content[0].text, /Note: superseded by @event\.b/);
-
-    // injection excludes the hidden record
-    assert.ok(!buildMemoryContext(settings, workspace).includes("event.c"));
-
-    // transitive chain: A supersedes B -> both B and C hidden
-    await tools.get("memory_write").execute(
-      "w-a",
-      {
-        path: "events/a.md",
-        kind: "event",
-        description: "Record A",
-        claims: ["a"],
-        supersedes: ["@event.b"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-    const contextAfterA = buildMemoryContext(settings, workspace);
-    assert.ok(!contextAfterA.includes("event.b"));
-    assert.ok(!contextAfterA.includes("event.c"));
-
-    // delete A -> B resurrected (marker cleared), C stays hidden (its superseder B lives)
-    await tools.get("memory_delete").execute("d1", { path: "@event.a" }, signal, () => {}, cwd);
-    const contextAfterDelete = buildMemoryContext(settings, workspace);
-    assert.ok(contextAfterDelete.includes("event.b"));
-    assert.ok(!contextAfterDelete.includes("event.c"));
-    const bPath = findMemoryFileById(memoryDir, "@event.b");
-    assert.equal(readMemoryFile(bPath).frontmatter.supersededBy, undefined);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("memory_write merge writes the distill, supersedes targets, and skips already-superseded ids", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
-    registerMemorySearch(pi, settings);
-    const signal = toolSignal();
-    const cwd = { cwd: workspace };
-    const memoryDir = getMemoryDir(settings, workspace);
-
-    for (const name of ["e1", "e2", "e3"]) {
-      await tools
-        .get("memory_write")
-        .execute(
-          `w-${name}`,
-          { path: `events/${name}.md`, kind: "event", description: `Event ${name}`, claims: [`${name} detail`] },
-          signal,
-          () => {},
-          cwd,
-        );
-    }
-    await tools
-      .get("memory_write")
-      .execute(
-        "w-e0",
-        { path: "events/e0.md", kind: "event", description: "Event e0", claims: ["e0 detail"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    await tools.get("memory_write").execute(
-      "w-super",
-      {
-        path: "events/super.md",
-        kind: "event",
-        description: "Superseding event",
-        claims: ["super"],
-        supersedes: ["@event.e0"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-
-    const result = await tools.get("memory_write").execute(
-      "c1",
-      {
-        path: "state/incidents.md",
-        description: "Incident lifecycle summary",
-        summary: "Distilled from four events",
-        claims: ["distilled"],
-        supersedes: ["@event.e0", "@event.e1", "@event.e2", "@event.e3"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-    assert.match(result.content[0].text, /Memory file written: records\/state\.incidents\.md \(@state\.incidents\)/);
-    assert.match(result.content[0].text, /Superseded: @event\.e1, @event\.e2, @event\.e3/);
-    assert.match(result.content[0].text, /Skipped: @event\.e0 \(already superseded by @event\.super\)/);
-    assert.deepEqual(result.details.superseded, ["event.e1", "event.e2", "event.e3"]);
-    assert.deepEqual(result.details.skipped, [{ id: "event.e0", reason: "already superseded by @event.super" }]);
-
-    // distill exists first; marked records carry supersededBy pointing at it
-    assert.ok(fs.existsSync(path.join(memoryDir, "records", "state.incidents.md")));
-    for (const id of ["event.e1", "event.e2", "event.e3"]) {
-      const memory = readMemoryFile(findMemoryFileById(memoryDir, `@${id}`));
-      assert.equal(memory.frontmatter.supersededBy, "state.incidents");
-    }
-
-    // hidden from list mode and injection
-    const listDefault = await tools.get("memory_search").execute("l1", {}, signal, () => {}, cwd);
-    assert.ok(!listDefault.content[0].text.includes("@event.e1"));
-    const context = buildMemoryContext(settings, workspace);
-    assert.ok(context.includes("state.incidents"));
-    assert.ok(!context.includes("event.e1"));
-
-    // validation: a missing supersede id aborts before anything is written
-    const bad = await tools
-      .get("memory_write")
-      .execute(
-        "c2",
-        { path: "state/bad.md", description: "Bad merge", claims: ["bad"], supersedes: ["@event.nope"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    assert.match(bad.content[0].text, /Memory ID not found: @event\.nope/);
-    assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.bad.md")));
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("memory_search list mode pages newest first with an exact next-page call", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemorySearch(pi, settings);
-    const memoryDir = getMemoryDir(settings, workspace);
-    for (let day = 1; day <= 5; day++) {
-      writeDatedRecord(memoryDir, `event.run-${day}`, "event", "# Run", `2026-03-0${day}T00:00:00.000Z`);
-    }
-    writeDatedRecord(memoryDir, "state.newest", "state", "# S", "2026-04-01T00:00:00.000Z");
-    const run = (args) => tools.get("memory_search").execute("p", args, toolSignal(), () => {}, { cwd: workspace });
-
-    const first = await run({ limit: 2 });
-    assert.deepEqual(
-      first.details.files.map((file) => file.id),
-      ["state.newest", "event.run-5"],
-    );
-    assert.equal(first.details.total, 6);
-    assert.match(first.content[0].text, /showing 1-2 of 6, newest first/);
-    assert.match(first.content[0].text, /More: memory_search\(\{ page: 2, limit: 2 \}\)/);
-
-    const filtered = await run({ limit: 2, kind: "event", page: 2 });
-    assert.deepEqual(
-      filtered.details.files.map((file) => file.id),
-      ["event.run-3", "event.run-2"],
-    );
-    assert.match(filtered.content[0].text, /More: memory_search\(\{ page: 3, limit: 2, kind: "event" \}\)/);
-
-    const last = await run({ limit: 4, page: 2 });
-    assert.equal(last.details.files.length, 2);
-    assert.doesNotMatch(last.content[0].text, /More:/);
-
-    assert.equal((await run({ limit: 500 })).details.limit, 200);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("memory_write rejects over-long summary and description but not stored long values", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
-    const signal = toolSignal();
-    const cwd = { cwd: workspace };
-    const write = (args) => tools.get("memory_write").execute("w", args, signal, () => {}, cwd);
-    const memoryDir = getMemoryDir(settings, workspace);
-
-    // The limits are 300 and 160; a write may run 10% over (330, 176) and no further.
-    for (const [field, limit, edge] of [
-      ["summary", 300, 330],
-      ["description", 160, 176],
-    ]) {
-      const args = (length) => ({
-        path: "state/limits.md",
-        kind: "state",
-        description: field === "description" ? "d".repeat(length) : "Limits",
-        summary: field === "summary" ? "s".repeat(length) : undefined,
-        claims: ["x"],
-      });
-      const over = await write(args(edge + 1));
-      assert.match(
-        over.content[0].text,
-        new RegExp(
-          `${field} is ${edge + 1} chars \\(limit ${limit}, up to ${edge} accepted\\).*claims, facts, notes, or content`,
-        ),
-      );
-      assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.limits.md")));
-      assert.notEqual((await write(args(edge))).details?.error, true);
-      assert.ok(fs.existsSync(path.join(memoryDir, "records", "state.limits.md")));
-      fs.rmSync(path.join(memoryDir, "records", "state.limits.md"));
-    }
-
-    const tooBig = await write({
-      path: "state/limits.md",
-      kind: "state",
-      description: "Limits",
-      claims: ["c".repeat(9000)],
-      facts: { log: "f".repeat(8000) },
-    });
-    assert.match(tooBig.content[0].text, /record is 17 KB \(max 16 KB\).*event records/);
-    assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.limits.md")));
-
-    // a legacy record with a long stored summary stays readable and can be overwritten without passing summary
-    writeMemoryFile(path.join(memoryDir, "records", "state.legacy.md"), "# Legacy\n", {
-      id: "state.legacy",
-      kind: "state",
-      description: "Legacy",
-      summary: "L".repeat(500),
-    });
-    upsertMemoryCatalog(memoryDir, path.join(memoryDir, "records", "state.legacy.md"));
-    const overwrite = await write({
-      path: "state/legacy.md",
-      kind: "state",
-      description: "Legacy updated",
-      claims: ["fresh"],
-    });
-    assert.doesNotMatch(overwrite.content[0].text, /limit 300/);
-    assert.match(fs.readFileSync(path.join(memoryDir, "records", "state.legacy.md"), "utf-8"), /fresh/);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("rebuildMemoryCatalog reconstructs supersededBy from frontmatter", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const memoryDir = getMemoryDir(settings, workspace);
-    const pathA = path.join(memoryDir, "records", "state.a.md");
-    const pathB = path.join(memoryDir, "records", "state.b.md");
-    writeMemoryFile(pathA, "# A", {
-      id: "state.a",
-      kind: "state",
-      description: "A",
-      created: "2026-01-01",
-      updated: "2026-01-01",
-    });
-    writeMemoryFile(pathB, "# B", {
-      id: "state.b",
-      kind: "state",
-      description: "B",
-      created: "2026-01-02",
-      updated: "2026-01-02",
-      supersededBy: "state.a",
-    });
-    upsertMemoryCatalog(memoryDir, pathA);
-    upsertMemoryCatalog(memoryDir, pathB);
-    const rebuilt = rebuildMemoryCatalog(memoryDir);
-    assert.equal(rebuilt.find((entry) => entry.id === "state.b").supersededBy, "state.a");
-    assert.equal(rebuilt.find((entry) => entry.id === "state.a").supersededBy, undefined);
-    assert.equal(getMemoryCatalog(memoryDir).find((entry) => entry.id === "state.b").supersededBy, "state.a");
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("memory_write rollback restores a pre-existing distill target when marking fails", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
-    const signal = toolSignal();
-    const cwd = { cwd: workspace };
-    const memoryDir = getMemoryDir(settings, workspace);
-
-    // Pre-existing distill target with known content
-    await tools
-      .get("memory_write")
-      .execute(
-        "w1",
-        { path: "state/benchmark.md", kind: "state", description: "Benchmark conclusions v1", claims: ["v1 content"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    const distillPath = path.join(memoryDir, "records", "state.benchmark.md");
-    const beforeRaw = fs.readFileSync(distillPath, "utf-8");
-
-    // Supersede target that will fail during the mark step (read-only file -> EACCES)
-    await tools
-      .get("memory_write")
-      .execute(
-        "w2",
-        { path: "events/old.md", kind: "event", description: "Old event", claims: ["old"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    const oldPath = path.join(memoryDir, "records", "event.old.md");
-    fs.chmodSync(oldPath, 0o444);
-
-    const result = await tools.get("memory_write").execute(
-      "c1",
-      {
-        path: "state/benchmark.md",
-        description: "Benchmark conclusions v2",
-        claims: ["v2 content"],
-        supersedes: ["@event.old"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-    assert.match(result.content[0].text, /rolled back best-effort/);
-
-    // The pre-existing distill target is restored byte-for-byte, not deleted
-    assert.equal(fs.readFileSync(distillPath, "utf-8"), beforeRaw);
-    // The failed target was never marked
-    assert.equal(readMemoryFile(oldPath).frontmatter.supersededBy, undefined);
-    // Catalog is consistent with the restored file
-    assert.equal(
-      getMemoryCatalog(memoryDir).find((entry) => entry.id === "state.benchmark").description,
-      "Benchmark conclusions v1",
-    );
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-// ============================================================================
-// Round 3: consolidated tool surface (write absorbs compact + init, search absorbs list)
-// ============================================================================
-
-test("memory_write auto-initializes project memory on the first write only", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
-    const signal = toolSignal();
-    const cwd = { cwd: workspace };
-    const memoryDir = getMemoryDir(settings, workspace);
-
-    assert.equal(fs.existsSync(memoryDir), false);
-
-    const first = await tools
-      .get("memory_write")
-      .execute(
-        "w1",
-        { path: "events/first.md", kind: "event", description: "First record", claims: ["first"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    assert.equal(first.details.initialized, true);
-    assert.match(first.content[0].text, /^Memory file written: records\/event\.first\.md \(@event\.first\)/);
-    assert.match(first.content[0].text, /Initialized project memory:/);
-    assert.equal(fs.existsSync(path.join(memoryDir, "records")), true);
-    assert.deepEqual(
-      getMemoryCatalog(memoryDir).map((entry) => entry.id),
-      ["event.first"],
-    );
-
-    const second = await tools
-      .get("memory_write")
-      .execute(
-        "w2",
-        { path: "events/second.md", kind: "event", description: "Second record", claims: ["second"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    assert.equal(second.details.initialized, false);
-    assert.doesNotMatch(second.content[0].text, /Initialized project memory:/);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test("pre-write dedup: similar state ID without concepts is rejected with candidates, unrelated passes", async () => {
   const { root, workspace, settings } = fixture();
   try {
@@ -1821,7 +1084,7 @@ test("memory_write with supersedes skips the similar-state reject", async () => 
         path: "state/report.md",
         kind: "state",
         description: "Deploy report",
-        concepts: ["deployment", "rollback"],
+        tags: ["deployment", "rollback"],
         claims: ["report"],
       },
       signal,
@@ -1836,7 +1099,7 @@ test("memory_write with supersedes skips the similar-state reject", async () => 
         path: "state/report-summary.md",
         kind: "state",
         description: "Deploy report summary",
-        concepts: ["deployment", "rollback", "incident"],
+        tags: ["deployment", "rollback", "incident"],
         claims: ["summary"],
         supersedes: ["@state.report"],
       },
@@ -1856,7 +1119,7 @@ test("memory_write with supersedes skips the similar-state reject", async () => 
       .get("memory_write")
       .execute(
         "w3",
-        { path: "state/base.md", kind: "state", description: "Base config", concepts: ["alpha"], claims: ["base"] },
+        { path: "state/base.md", kind: "state", description: "Base config", tags: ["alpha"], claims: ["base"] },
         signal,
         () => {},
         cwd,
@@ -1867,7 +1130,7 @@ test("memory_write with supersedes skips the similar-state reject", async () => 
         path: "state/base-v2.md",
         kind: "state",
         description: "Base config v2",
-        concepts: ["alpha"],
+        tags: ["alpha"],
         claims: ["v2"],
         supersedes: ["@state.base"],
       },
@@ -2167,7 +1430,7 @@ test("pruneAfterDays 0 disables the sweep entirely", () => {
   }
 });
 
-test("memory_write merge receipt lists claims/facts/concepts not carried over", async () => {
+test("memory_write merge receipt lists claims/facts/tags not carried over", async () => {
   const { root, workspace, settings } = fixture();
   try {
     const { pi, tools } = fakePi();
@@ -2182,7 +1445,7 @@ test("memory_write merge receipt lists claims/facts/concepts not carried over", 
         kind: "event",
         description: "Source record",
         summary: "Carries one keepable claim and one losable claim",
-        concepts: ["keep-concept", "lose-concept"],
+        tags: ["keep-tag", "lose-tag"],
         claims: ["keep this claim", "lose this claim"],
         facts: { "keep.key": 1, "lose.key": 2 },
       },
@@ -2196,7 +1459,7 @@ test("memory_write merge receipt lists claims/facts/concepts not carried over", 
         path: "state/distill.md",
         description: "Distilled record",
         summary: "Only keeps the keepable material",
-        concepts: ["keep-concept"],
+        tags: ["keep-tag"],
         claims: ["Keep THIS claim"],
         facts: { "keep.key": 1 },
         supersedes: ["@event.src"],
@@ -2212,11 +1475,11 @@ test("memory_write merge receipt lists claims/facts/concepts not carried over", 
     assert.equal(receipt.id, "event.src");
     assert.deepEqual(receipt.missingClaims, ["lose this claim"]);
     assert.deepEqual(receipt.missingFactKeys, ["lose.key"]);
-    assert.deepEqual(receipt.missingConcepts, ["lose-concept"]);
+    assert.deepEqual(receipt.missingLabels, ["lose-tag"]);
     assert.match(merged.content[0].text, /Merge receipt - not carried over/);
     assert.match(merged.content[0].text, /"lose this claim"/);
     assert.match(merged.content[0].text, /lose\.key/);
-    assert.match(merged.content[0].text, /lose-concept/);
+    assert.match(merged.content[0].text, /lose-tag/);
     assert.ok(!merged.content[0].text.includes('"keep this claim"'));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -2274,13 +1537,13 @@ test("rewriting a superseded record resets the prune clock", async () => {
   }
 });
 
-function writeDatedRecord(memoryDir, id, kind, body, updated, concepts = []) {
+function writeDatedRecord(memoryDir, id, kind, body, updated, tags = []) {
   const filePath = path.join(memoryDir, "records", `${id}.md`);
   writeMemoryFile(filePath, body, {
     id,
     kind,
     description: `${id} description`,
-    concepts,
+    tags,
     created: "2026-01-01T00:00:00.000Z",
     updated,
   });

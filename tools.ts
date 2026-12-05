@@ -12,6 +12,7 @@ import {
   findMemoryBacklinks,
   findMemoryFileById,
   findSimilarStates,
+  foldLabels,
   formatMemoryAge,
   formatMemoryRead,
   getCurrentDate,
@@ -22,7 +23,7 @@ import {
   memoryFileFromCatalogEntry,
   memoryTimestamp,
   missingWorkspaceRoot,
-  normalizeMemoryConcepts,
+  normalizeLabel,
   noteMemoryRead,
   parseMemoryFacts,
   readMemoryFile,
@@ -37,13 +38,7 @@ import {
   writeMemoryFile,
 } from "./memoryMdCore.js";
 import { searchMemoryFiles } from "./search-engine.js";
-import type {
-  ConceptDuplicateHint,
-  MemoryFrontmatter,
-  MemoryMdSettings,
-  MemoryReadView,
-  StructuredMemoryFields,
-} from "./types.js";
+import type { MemoryFrontmatter, MemoryMdSettings, MemoryReadView, StructuredMemoryFields } from "./types.js";
 
 // Re-export types for convenience
 export type { ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
@@ -75,14 +70,6 @@ function buildToolCallText(name: string, args: Record<string, unknown>, theme: T
 
 function getResultText(result: { content: Array<{ type: string; text?: string }> }): string {
   return result.content[0]?.text ?? "";
-}
-
-function formatConceptDuplicateHints(hints?: ConceptDuplicateHint[]): string {
-  if (!hints?.length) return "";
-  return [
-    "Possible duplicate concepts:",
-    ...hints.map((hint) => `- ${hint.concept} is similar to ${hint.candidate} (${hint.score})`),
-  ].join("\n");
 }
 
 // Secret-shaped values, adapted from gitleaks' default rules (config/gitleaks.toml): provider
@@ -168,10 +155,8 @@ function buildMemoryWriteWarnings(input: {
   content?: string;
   finalSensitive: boolean;
   detectedSensitive: boolean;
-  hygieneWarnings?: string[];
 }): string[] {
   const warnings: string[] = [];
-  if (input.hygieneWarnings?.length) warnings.push(...input.hygieneWarnings);
   if (!input.summary?.trim()) warnings.push("Add a one-sentence summary so future searches do not need full prose.");
   if (!input.claims?.length && Object.keys(input.facts ?? {}).length === 0) {
     warnings.push("Add at least one claim or fact for durable retrieval.");
@@ -457,7 +442,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
     label: "Memory Write",
     description:
       "Create or replace a structured project memory record. Logical state/ and events/ paths are stored under records/<stable-id>.md. " +
-      "Prefer summary, concepts, claims, facts, relations, and optional notes over long prose. " +
+      "Prefer summary, tags, claims, facts, relations, and optional notes over long prose. " +
       "state = current truth: overwrite the same id instead of adding snapshots. " +
       "A new state needs lifespan: 'standing' = true until someone changes it (rules, preferences, architecture, environment); " +
       "'working' = true while the work is in flight (progress, plan, spec, handoff). " +
@@ -482,13 +467,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           description: `One-sentence semantic summary for compact reads (max ${MAX_SUMMARY_CHARS} chars)`,
         }),
       ),
-      concepts: Type.Optional(
-        Type.Array(
-          Type.String({
-            description: "2-5 reusable topic keywords",
-          }),
-        ),
-      ),
+      concepts: Type.Optional(Type.Array(Type.String({ description: "Old name of tags; values are added to tags" }))),
       claims: Type.Optional(Type.Array(Type.String({ description: "Important conclusions or decisions" }))),
       facts: Type.Optional(
         Type.Record(Type.String(), Type.Any({ description: "Machine-readable scalar/array fact values" })),
@@ -500,7 +479,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         ),
       ),
       notes: Type.Optional(Type.String({ description: "Optional prose/evidence rendered after structured knowledge" })),
-      tags: Type.Optional(Type.Array(Type.String())),
+      tags: Type.Optional(Type.Array(Type.String({ description: "2-5 short keywords" }))),
       sensitive: Type.Optional(
         Type.Boolean({
           description:
@@ -586,14 +565,13 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         if (content && (Object.keys(facts ?? {}).length || Object.keys(relations ?? {}).length || notes)) {
           throw new Error("facts, relations, and notes are only generated when content is omitted");
         }
-        const conceptNormalization = normalizeMemoryConcepts(memoryDir, concepts);
-        const normalizedConcepts = conceptNormalization.concepts;
+        // One label field: a call that still passes concepts has them normalized and added to the tags.
+        const labels = foldLabels(tags, concepts?.map(normalizeLabel).filter(Boolean));
         const memoryContent =
           content ??
           buildStructuredMemoryContent({
             description,
             summary,
-            concepts: normalizedConcepts,
             claims,
             facts,
             relations,
@@ -602,14 +580,13 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
 
         const detectedSensitive = hasSensitiveMemoryInput({
           content: memoryContent,
-          concepts: normalizedConcepts,
           description,
           facts,
           relations,
           summary,
           claims,
           notes,
-          tags,
+          tags: labels,
         });
 
         const contentValidation = validateMemoryContent(memoryContent);
@@ -679,7 +656,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           supersededBy?: string;
           claims?: string[];
           factKeys: string[];
-          concepts: string[];
+          labels: string[];
         }> = [];
         if (supersedes?.length) {
           for (const ref of supersedes) {
@@ -693,7 +670,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
               supersededBy: memory.frontmatter.supersededBy,
               claims: memory.frontmatter.claims,
               factKeys: Object.keys(parseMemoryFacts(memory.content).facts ?? {}),
-              concepts: memory.frontmatter.concepts ?? [],
+              labels: foldLabels(memory.frontmatter.tags, memory.frontmatter.concepts),
             });
           }
         }
@@ -716,13 +693,13 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           ...existing?.frontmatter,
           description,
           summary,
-          concepts: normalizedConcepts,
           claims,
           created: existing?.frontmatter.created ?? today,
           updated: today,
-          ...(tags && { tags }),
+          ...((tags || concepts) && { tags: labels }),
           ...(lifespan && { lifespan }),
         };
+        delete frontmatter.concepts;
         if (target.kind !== "state") delete frontmatter.lifespan;
         if (finalSensitive) frontmatter.sensitive = true;
         else delete frontmatter.sensitive;
@@ -790,35 +767,32 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         }
 
         const relTarget = path.relative(memoryDir, target.filePath);
-        const duplicateHints = formatConceptDuplicateHints(conceptNormalization.audit.possibleDuplicates);
-        const writeWarnings = formatMemoryWriteWarnings(
-          buildMemoryWriteWarnings({
-            summary,
-            claims,
-            facts,
-            content,
-            finalSensitive,
-            detectedSensitive,
-            hygieneWarnings: conceptNormalization.audit.warnings,
-          }),
-        );
+        const warnings = buildMemoryWriteWarnings({
+          summary,
+          claims,
+          facts,
+          content,
+          finalSensitive,
+          detectedSensitive,
+        });
+        const writeWarnings = formatMemoryWriteWarnings(warnings);
         const operation = beforeRaw === undefined ? "create" : "overwrite";
 
         // Merge receipt: structured fields of each marked source the distilled
         // record did NOT carry over. Claims match fuzzily (normalized equality
-        // or containment in the merged content); fact keys and concepts exactly.
+        // or containment in the merged content); fact keys and labels exactly.
         // Makes the merge loss visible at merge time, before passive prune can
         // delete the source record for good.
         const normalizeClaimText = (value: string) => value.toLowerCase().replace(/\s+/g, " ").trim();
         const mergedFactKeys = new Set(Object.keys(parseMemoryFacts(memoryContent).facts ?? {}));
-        const mergedConceptSet = new Set(frontmatter.concepts ?? []);
+        const mergedLabelSet = new Set(frontmatter.tags ?? []);
         const mergedClaimSet = new Set((frontmatter.claims ?? []).map(normalizeClaimText));
         const mergedContentNorm = normalizeClaimText(memoryContent);
         const receipts: Array<{
           id: string;
           missingClaims: string[];
           missingFactKeys: string[];
-          missingConcepts: string[];
+          missingLabels: string[];
         }> = [];
         for (const source of supersedeTargets) {
           if (!supersededIds.includes(source.id)) continue;
@@ -827,9 +801,9 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             return !mergedClaimSet.has(norm) && !mergedContentNorm.includes(norm);
           });
           const missingFactKeys = source.factKeys.filter((key) => !mergedFactKeys.has(key));
-          const missingConcepts = source.concepts.filter((concept) => !mergedConceptSet.has(concept));
-          if (missingClaims.length || missingFactKeys.length || missingConcepts.length) {
-            receipts.push({ id: source.id, missingClaims, missingFactKeys, missingConcepts });
+          const missingLabels = source.labels.filter((label) => !mergedLabelSet.has(label));
+          if (missingClaims.length || missingFactKeys.length || missingLabels.length) {
+            receipts.push({ id: source.id, missingClaims, missingFactKeys, missingLabels });
           }
         }
 
@@ -856,8 +830,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
               parts.push(`${r.missingClaims.length} claim(s): ${r.missingClaims.map((c) => `"${c}"`).join(", ")}`);
             if (r.missingFactKeys.length)
               parts.push(`${r.missingFactKeys.length} fact key(s): ${r.missingFactKeys.join(", ")}`);
-            if (r.missingConcepts.length)
-              parts.push(`${r.missingConcepts.length} concept(s): ${r.missingConcepts.join(", ")}`);
+            if (r.missingLabels.length) parts.push(`${r.missingLabels.length} tag(s): ${r.missingLabels.join(", ")}`);
             return `  @${r.id} - ${parts.join("; ")}`;
           });
           responseParts.push(
@@ -866,7 +839,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             ),
           );
         }
-        if (duplicateHints) responseParts.push(duplicateHints);
         if (writeWarnings) responseParts.push(writeWarnings);
         return {
           content: [{ type: "text", text: responseParts.join("\n\n") }],
@@ -876,19 +848,10 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             initialized,
             diff: overwriteDiff,
             frontmatter: { ...frontmatter, id: target.id, kind: target.kind },
-            concepts: conceptNormalization.audit,
             receipt: receipts,
             superseded: supersededIds,
             skipped,
-            warnings: buildMemoryWriteWarnings({
-              summary,
-              claims,
-              facts,
-              content,
-              finalSensitive,
-              detectedSensitive,
-              hygieneWarnings: conceptNormalization.audit.warnings,
-            }),
+            warnings,
           },
         };
       } catch (error) {
@@ -903,13 +866,11 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
     renderResult: (result, options, theme) => {
       const details = result.details as {
         frontmatter?: { description?: string; tags?: string[] };
-        concepts?: { possibleDuplicates?: ConceptDuplicateHint[] };
         diff?: MemoryOverwriteDiffSummary;
       };
       return renderMemoryResult(result, options, theme, {
         description: details?.frontmatter?.description,
         tags: details?.frontmatter?.tags,
-        notice: formatConceptDuplicateHints(details?.concepts?.possibleDuplicates),
         diff: details?.diff,
       });
     },
@@ -940,7 +901,7 @@ export function registerMemoryDelete(pi: ExtensionAPI, settings: MemoryMdSetting
         }
         return {
           content: [{ type: "text", text: responseParts.join("\n\n") }],
-          details: { ...deleted, conceptCount: deleted.dictionary.concepts.length },
+          details: deleted,
         };
       } catch (error) {
         return {

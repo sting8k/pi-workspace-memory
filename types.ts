@@ -14,39 +14,12 @@ export type MemoryFactInputValue = MemoryFactValue | { [key: string]: MemoryFact
 
 export interface StructuredMemoryFields {
   summary?: string;
+  /** Written before tags became the one label field; read together with tags. */
   concepts?: string[];
   claims?: string[];
   facts?: Record<string, MemoryFactInputValue>;
   relations?: Record<string, string>;
   notes?: string;
-}
-
-export interface ConceptDictionary {
-  version: 1;
-  concepts: string[];
-  aliases: Record<string, string>;
-}
-
-export interface ConceptDuplicateHint {
-  concept: string;
-  candidate: string;
-  score: number;
-}
-
-export interface ConceptNormalizationAudit {
-  canonical: string[];
-  resolvedAliases: Record<string, string>;
-  registered: string[];
-  possibleDuplicates: ConceptDuplicateHint[];
-  warnings: string[];
-}
-
-export interface ConceptAliasResult {
-  ok: boolean;
-  error?: string;
-  alias?: string;
-  canonical?: string;
-  converted?: boolean;
 }
 
 export interface MemoryFrontmatter {

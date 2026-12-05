@@ -22,8 +22,7 @@ Project-scoped Markdown memory for the Pi coding agent — durable state, report
      ~/.pi/memory-md/projects/<slug>/
      ├── records/         state.*.md  event.*.md   ← source of truth
      ├── .origin.json     the folder this memory belongs to
-     ├── .catalog.json    slim rebuildable index    (derived)
-     └── .concepts.json   concepts + alias map      (derived)
+     └── .catalog.json    slim rebuildable index    (derived)
 ```
 
 - `state` = still-current facts; `event` = append-only reports. Writes are identity-addressed: `memory_write(path="events/foo.md", kind="event")` stores `records/event.foo.md` (legacy `state/`/`events/` paths remain readable).
@@ -64,7 +63,7 @@ Default to `event`; use `state` only for knowledge still true tomorrow. Update s
 
 ## Write semantics
 
-`memory_write` generates compact Markdown from structured fields. The summary is stored once, in frontmatter, and the body holds only the facts block and the notes — `summary`, `concepts`, `claims`, `facts` (JSON scalars/arrays; nested objects flatten to dotted keys), `relations` (`@id` links to existing records in the same project; unknown or self targets are rejected), `notes` (loaded only in full view). One machine-checkable facts block per record:
+`memory_write` generates compact Markdown from structured fields. The summary is stored once, in frontmatter, and the body holds only the facts block and the notes — `summary`, `tags`, `claims`, `facts` (JSON scalars/arrays; nested objects flatten to dotted keys), `relations` (`@id` links to existing records in the same project; unknown or self targets are rejected), `notes` (loaded only in full view). One machine-checkable facts block per record:
 
 ```markdown
 <!-- memory:facts:v1 -->
@@ -74,6 +73,7 @@ relation.follow_up -> @event.next-investigation
 ```
 
 - **Field limits** — the limits are 300 chars for `summary` and 160 for `description`, and a write is rejected beyond 10% over (330 and 176), or when the record (body plus claims) exceeds 16 KB; longer text belongs in `claims`, `facts`, `notes`, or `content`, and history belongs in event records. Only the input of that write is checked, so already-stored long values stay readable. States hold current truth (overwrite in place); events record milestones, decisions, or results, not per-action logs.
+- **Labels** — `tags` is the one label field, 2-5 short keywords. A call that still passes `concepts` has those values normalized (lower case, hyphens) and added to its tags; nothing is stored under `concepts` any more. Records written earlier keep theirs, and they are read, shown and searched together with their tags, so nothing findable stops being findable. An overwrite stores the labels of that call, like every other field. Existing `.concepts.json` files are no longer read.
 - **Overwrite diff** — replacing an existing record returns a compact line diff; fresh creates keep the plain response.
 - **Sensitive** — `sensitive: true` blocks auto-injection; secret-shaped values are flagged with a warning, not rejected. Detection follows gitleaks-style rules (provider token prefixes such as `ghp_`/`sk-ant-`/`AKIA`, private key blocks, credentials in URLs, and `key = <high-entropy value>` assignments); words like "password" or "ssh" alone do not count, so credentials written in prose need an explicit `sensitive: true`. The flag is recomputed on overwrite.
 - **Supersedes** (manual compaction) — `supersedes: ["@a", "@b"]` validates every ID before touching disk, writes the distilled record, then marks each target `supersededBy`. Hiding is derived at read time: a record stays hidden only while its superseder exists, deleting the superseder resurrects it, and writing to a hidden record clears the marker.
@@ -93,7 +93,7 @@ Nothing is removed for being old. The clock is the project's own *write-days*: d
 
 Reads are kept in `.usage.json` next to the records. Tracking starts the day a project is first seen by this version, and that day counts as a touch of every record, so nothing expires before the project has 8 further write-days. Every removal is logged in `.pruned.log`. `pruneAfterDays: 0` turns all of it off.
 
-`memory_search` hides superseded records by default (`includeSuperseded: true` to list them); list mode (no query) shows records newest first, `limit` (default 50, max 200) per `page` with a ready-to-copy next-page call. A query is matched against every field of a record. `memory_read` returns everything stored (summary, claims and concepts, then the body with facts, relations and notes); `view: "summary"` returns only the description, summary and concepts. It reads hidden records and appends a supersede note. The full view also lists "Referenced by": live records whose relations point at this one, grouped by relation name (up to 20). The catalog rebuilds entirely from frontmatter; no migration needed.
+`memory_search` hides superseded records by default (`includeSuperseded: true` to list them); list mode (no query) shows records newest first, `limit` (default 50, max 200) per `page` with a ready-to-copy next-page call. A query is matched against every field of a record. `memory_read` returns everything stored (summary and claims, then the body with facts, relations and notes); `view: "summary"` returns only the description and summary. It reads hidden records and appends a supersede note. The full view also lists "Referenced by": live records whose relations point at this one, grouped by relation name (up to 20). The catalog rebuilds entirely from frontmatter; no migration needed.
 
 ## Configuration
 

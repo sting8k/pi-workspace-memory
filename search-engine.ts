@@ -4,11 +4,12 @@
  * Regex support, stopword filtering, multi-term OR matching, line-based snippets.
  */
 
+import { foldLabels } from "./memoryMdCore.js";
 import type { MemoryFile } from "./types.js";
 
 // ── Types ──
 
-export type MatchedField = "content" | "tags" | "description" | "summary" | "concepts" | "claims" | "id" | "kind";
+export type MatchedField = "content" | "tags" | "description" | "summary" | "claims" | "id" | "kind";
 
 export interface SearchHit {
   path: string;
@@ -174,15 +175,17 @@ const lineSnippet = (text: string, regex: RegExp, contextLines = SEARCH_CONTEXT_
   return truncateSnippet(parts.join("\n"));
 };
 
+// Labels of a record: its tags plus the concepts of records written before tags became the one label field.
+const labelsOf = (memory: MemoryFile) => foldLabels(memory.frontmatter.tags, memory.frontmatter.concepts);
+
 function buildSearchText(memory: MemoryFile): string {
   return [
     memory.frontmatter.id ?? "",
     memory.frontmatter.kind ?? "",
     memory.frontmatter.description,
     memory.frontmatter.summary ?? "",
-    memory.frontmatter.concepts?.join("\n") ?? "",
     memory.frontmatter.claims?.join("\n") ?? "",
-    memory.frontmatter.tags?.join(" ") ?? "",
+    labelsOf(memory).join(" "),
     memory.content,
   ].join("\n");
 }
@@ -190,10 +193,9 @@ function buildSearchText(memory: MemoryFile): string {
 function detectMatchedFields(memory: MemoryFile, regex: RegExp): MatchedField[] {
   const fields: MatchedField[] = [];
   if (regex.test(memory.content)) fields.push("content");
-  if (memory.frontmatter.tags?.some((t) => regex.test(t))) fields.push("tags");
+  if (labelsOf(memory).some((label) => regex.test(label))) fields.push("tags");
   if (regex.test(memory.frontmatter.description)) fields.push("description");
   if (memory.frontmatter.summary && regex.test(memory.frontmatter.summary)) fields.push("summary");
-  if (memory.frontmatter.concepts?.some((concept) => regex.test(concept))) fields.push("concepts");
   if (memory.frontmatter.claims?.some((claim) => regex.test(claim))) fields.push("claims");
   if (memory.frontmatter.id && regex.test(memory.frontmatter.id)) fields.push("id");
   if (memory.frontmatter.kind && regex.test(memory.frontmatter.kind)) fields.push("kind");
@@ -201,11 +203,11 @@ function detectMatchedFields(memory: MemoryFile, regex: RegExp): MatchedField[] 
 }
 
 function buildSnippet(memory: MemoryFile, regex: RegExp): string {
-  const { summary, concepts, claims, tags, description, id, kind } = memory.frontmatter;
+  const { summary, claims, description, id, kind } = memory.frontmatter;
+  const tags = labelsOf(memory);
   if (summary && regex.test(summary)) return truncateSnippet(summary);
-  if (concepts?.some((concept) => regex.test(concept))) return truncateSnippet(`Concepts: ${concepts.join(", ")}`);
   if (claims?.some((claim) => regex.test(claim))) return truncateSnippet(claims.join("\n"));
-  if (tags?.some((tag) => regex.test(tag))) return truncateSnippet(`Tags: ${tags.join(", ")}`);
+  if (tags.some((tag) => regex.test(tag))) return truncateSnippet(`Tags: ${tags.join(", ")}`);
   if (regex.test(description)) return truncateSnippet(description);
   if (regex.test(memory.content)) return lineSnippet(memory.content, regex);
   if (id && regex.test(id)) return truncateSnippet(`ID: ${id}`);
