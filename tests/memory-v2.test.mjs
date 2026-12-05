@@ -1229,6 +1229,9 @@ test("an overwrite keeps every content field the call does not pass, and an empt
       facts: { port: 9090 },
     });
     assert.notEqual(partial.details?.error, true);
+    // the warnings describe the record, not the call: nothing asks for a field that was kept
+    assert.doesNotMatch(partial.content[0].text, /Add a one-sentence summary/);
+    assert.doesNotMatch(partial.content[0].text, /Add at least one claim or fact/);
     let stored = read();
     assert.equal(stored.frontmatter.summary, "How the runtime is wired");
     assert.deepEqual(stored.frontmatter.claims, ["one", "two"]);
@@ -1244,8 +1247,27 @@ test("an overwrite keeps every content field the call does not pass, and an empt
     assert.match(stored.content, /relation\.related -> @event\.target/);
     assert.match(stored.content, /Still here\./);
 
-    // an empty value removes its field; the others stay
-    await write({ path: "state/runtime.md", kind: "state", description: "Runtime", summary: "", claims: [] });
+    // an empty value removes its field; the others stay, and the summary warning comes back
+    const emptied = await write({
+      path: "state/runtime.md",
+      kind: "state",
+      description: "Runtime",
+      summary: "",
+      claims: [],
+    });
+    assert.match(emptied.content[0].text, /Add a one-sentence summary/);
+
+    // a raw-content body with a facts block counts as facts, though `facts` cannot be passed with it
+    const rawFacts = await write({
+      path: "state/raw-facts.md",
+      kind: "state",
+      lifespan: "standing",
+      description: "Raw content with a facts block",
+      summary: "Written as raw content",
+      content: [MEMORY_FACTS_START, 'mode = "live"', MEMORY_FACTS_END, "", "## Notes", "Prose."].join("\n"),
+    });
+    assert.notEqual(rawFacts.details?.error, true);
+    assert.doesNotMatch(rawFacts.content[0].text, /Add at least one claim or fact/);
     stored = read();
     assert.equal(stored.frontmatter.summary, undefined);
     assert.equal(stored.frontmatter.claims, undefined);

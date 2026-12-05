@@ -159,10 +159,15 @@ function formatMemoryWriteWarnings(warnings: string[]): string {
   return ["Memory write warnings:", ...warnings.map((warning) => `- ${warning}`)].join("\n");
 }
 
+/**
+ * `storedSummary`, `storedClaims` and `storedFacts` are the record as it stands after this write,
+ * kept values included: the two "add a …" warnings are about the record, so a partial overwrite
+ * never asks for a field it just carried over. `content` and `secretFields` are this call's input.
+ */
 function buildMemoryWriteWarnings(input: {
-  summary?: string;
-  claims?: string[];
-  facts?: Record<string, unknown>;
+  storedSummary?: string;
+  storedClaims?: string[];
+  storedFacts?: Record<string, unknown>;
   content?: string;
   finalSensitive: boolean;
   detectedSensitive: boolean;
@@ -170,8 +175,10 @@ function buildMemoryWriteWarnings(input: {
   secretFields?: string[];
 }): string[] {
   const warnings: string[] = [];
-  if (!input.summary?.trim()) warnings.push("Add a one-sentence summary so future searches do not need full prose.");
-  if (!input.claims?.length && Object.keys(input.facts ?? {}).length === 0) {
+  if (!input.storedSummary?.trim()) {
+    warnings.push("Add a one-sentence summary so future searches do not need full prose.");
+  }
+  if (!input.storedClaims?.length && Object.keys(input.storedFacts ?? {}).length === 0) {
     warnings.push("Add at least one claim or fact for durable retrieval.");
   }
   if (input.content && input.content.length > 800) {
@@ -957,9 +964,10 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
 
         const relTarget = path.relative(memoryDir, target.filePath);
         const warnings = buildMemoryWriteWarnings({
-          summary,
-          claims,
-          facts,
+          storedSummary: effSummary,
+          storedClaims: effClaims,
+          // the facts of the file as just written, so a raw-content write is judged by its body too
+          storedFacts: parseMemoryFacts(memoryContent).facts,
           content,
           finalSensitive,
           detectedSensitive,
