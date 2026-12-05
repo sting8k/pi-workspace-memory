@@ -35,6 +35,7 @@ import {
   resolveMemoryPath,
   resolveMemoryWriteTarget,
   splitStoredBody,
+  stripStoredTitleLine,
   supersededByExists,
   upsertMemoryCatalog,
   validateMemoryContent,
@@ -518,6 +519,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
       "Create or replace a project memory record: one small note a later session needs and cannot get from the repo. " +
       `Max ${MAX_RECORD_BYTES / 1024} KB per record as stored, ${MAX_ITEM_CHARS} chars per claim or fact value. Use claims and facts, not prose. ` +
       "state = what is true now about one topic: overwrite the same id, drop what is no longer current. " +
+      "An overwrite keeps every field it does not pass, so send only what changes; an empty value removes a field. " +
       "A new state needs lifespan: 'standing' = holds until changed (rule, preference, architecture, environment), one item per record; " +
       "'working' = where in-flight work stands and what is next. " +
       "event = a milestone, decision or result worth recalling: the conclusion, not the report or a per-action log. " +
@@ -733,13 +735,15 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             ] ?? "",
           );
 
-        // The body is only rebuilt when the call passes one of its fields; otherwise it is kept byte for
-        // byte, so nothing stored is reshaped by a write that does not touch it.
+        // The body is only rebuilt when the call passes one of its fields; otherwise it is kept as stored,
+        // minus the legacy title line, so nothing is reshaped by a write that does not touch it.
         const bodyPassed = facts !== undefined || relations !== undefined || notes !== undefined;
         const memoryContent =
           content ??
           (stored && !bodyPassed
-            ? (existing?.content ?? "")
+            ? existing
+              ? stripStoredTitleLine(existing)
+              : ""
             : buildStructuredMemoryContent({
                 description,
                 summary: effSummary,

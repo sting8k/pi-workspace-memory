@@ -551,6 +551,22 @@ export function buildStructuredMemoryContent(fields: StructuredMemoryFields & { 
 }
 
 /**
+ * A legacy body opens with `# <summary>` or `# <description>`, both of which live in frontmatter now.
+ * Every overwrite drops that line, so a record stops showing two summaries as soon as it is written
+ * again, and a later body write cannot carry a stale title into the notes. Any other title is text.
+ */
+export function stripStoredTitleLine(memory: MemoryFile): string {
+  const content = memory.content ?? "";
+  const { summary, description } = memory.frontmatter;
+  const lines = content.split("\n");
+  const first = lines.findIndex((line) => line.trim());
+  if (first < 0) return content;
+  if (![summary, description].some((value) => value && lines[first] === `# ${value}`)) return content;
+  lines.splice(first, lines[first + 1]?.trim() === "" ? 2 : 1);
+  return lines.join("\n");
+}
+
+/**
  * The stored body of a record, as the three fields a write can pass: the facts block becomes facts and
  * relations, and whatever else the body holds becomes the notes. A legacy first line that repeats the
  * summary or the description is dropped, since both live in frontmatter. Bodies written as raw `content`
@@ -575,12 +591,12 @@ export function splitStoredBody(memory: MemoryFile): {
   } catch {
     // An unreadable facts block is not pulled apart: the whole body is carried over as notes.
   }
-  const { summary, description } = memory.frontmatter;
-  const lines = rest.split("\n");
+  const lines = stripStoredTitleLine({ ...memory, content: rest }).split("\n");
   while (lines.length && !lines[0].trim()) lines.shift();
-  if (lines.length && [summary, description].some((value) => value && lines[0] === `# ${value}`)) lines.shift();
-  while (lines.length && !lines[0].trim()) lines.shift();
-  if (lines[0] === "## Notes") lines.shift();
+  // The notes heading is written by this plugin, so it is structure: the first one is dropped rather
+  // than carried as text, wherever it stands, and the rebuild writes it back once.
+  const heading = lines.indexOf("## Notes");
+  if (heading >= 0) lines.splice(heading, 1);
   const notes = lines.join("\n").trim();
   return { facts, relations, notes: notes || undefined };
 }

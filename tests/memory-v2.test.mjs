@@ -1274,6 +1274,62 @@ test("an overwrite keeps every content field the call does not pass, and an empt
   }
 });
 
+test("an overwrite drops a legacy body title that repeats the stored summary", async () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const { pi, tools } = fakePi();
+    registerMemoryWrite(pi, settings);
+    const memoryDir = getMemoryDir(settings, workspace);
+    const write = (args) => tools.get("memory_write").execute("w", args, toolSignal(), () => {}, { cwd: workspace });
+    const filePath = path.join(memoryDir, "records", "state.legacy-title.md");
+    writeMemoryFile(filePath, "# The old summary\n\nEvidence prose.\n", {
+      id: "state.legacy-title",
+      kind: "state",
+      description: "Legacy title record",
+      summary: "The old summary",
+      lifespan: "standing",
+    });
+    upsertMemoryCatalog(memoryDir, filePath);
+
+    // a write that only changes the summary leaves no stale copy of the old one in the body
+    await write({
+      path: "state/legacy-title.md",
+      kind: "state",
+      description: "Legacy title record",
+      summary: "The new summary",
+    });
+    let stored = readMemoryFile(filePath);
+    assert.equal(stored.frontmatter.summary, "The new summary");
+    assert.doesNotMatch(stored.content, /The old summary/);
+    assert.match(stored.content, /Evidence prose\./);
+    assert.doesNotMatch(formatMemoryRead(stored), /The old summary/);
+
+    // and a later body write cannot carry the old line into the notes
+    await write({
+      path: "state/legacy-title.md",
+      kind: "state",
+      description: "Legacy title record",
+      notes: "Fresh evidence.",
+    });
+    stored = readMemoryFile(filePath);
+    assert.doesNotMatch(stored.content, /The old summary/);
+
+    // with nothing but tags changed, the title line goes and the rest is byte-identical
+    const kept = path.join(memoryDir, "records", "state.legacy-tags.md");
+    writeMemoryFile(kept, "# Tagged record\n\nBody that must not move.\n\n## Notes\nKept.\n", {
+      id: "state.legacy-tags",
+      kind: "state",
+      description: "Tagged record",
+      lifespan: "standing",
+    });
+    upsertMemoryCatalog(memoryDir, kept);
+    await write({ path: "state/legacy-tags.md", kind: "state", description: "Tagged record", tags: ["t"] });
+    assert.equal(readMemoryFile(kept).content, "Body that must not move.\n\n## Notes\nKept.\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a partial body update carries every stored body shape over without losing or doubling a line", async () => {
   const { root, workspace, settings } = fixture();
   try {
@@ -1316,9 +1372,14 @@ test("a partial body update carries every stored body shape over without losing 
       upsertMemoryCatalog(memoryDir, filePath);
       const before = fs.readFileSync(filePath, "utf-8");
 
-      // no body field passed: the file keeps its body byte for byte
+      // no body field passed: the body is kept as stored, minus a first line that repeats the stored
+      // summary or description (both live in frontmatter now)
       await write({ path: `state/shape-${index}.md`, kind: "state", description: "Legacy title" });
-      assert.equal(readMemoryFile(filePath).content, shape.body.replace(/^\n+/, ""), `${shape.name}: body kept`);
+      const titleLine = [shape.head.summary, "Legacy title"].filter(Boolean).map((value) => `# ${value}`);
+      const expected = titleLine.includes(shape.body.split("\n")[0])
+        ? shape.body.split("\n").slice(2).join("\n")
+        : shape.body.replace(/^\n+/, "");
+      assert.equal(readMemoryFile(filePath).content, expected, `${shape.name}: body kept`);
       assert.ok(before.length > 0);
 
       // one body field passed: the remainder survives, the matching first line does not come back
