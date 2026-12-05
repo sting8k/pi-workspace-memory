@@ -1,26 +1,25 @@
 #!/usr/bin/env node
 /**
  * One-off maintenance pass, not part of the extension: clears the `sensitive` flag from records that
- * only carry it because detection before v0.7.1 (2026-10-13) matched words like "password" instead of
- * secret-shaped values. The flag keeps a record out of the injected list, so a stale flag hides it.
+ * only carry it because detection used to match words like "password" instead of secret-shaped values,
+ * and used to read every field instead of the ones the flag hides. A stale flag keeps a record's line
+ * out of the injected list for nothing.
  *
  *   node scripts/recompute-sensitive.mjs <store path>            # dry run, prints the list
  *   node scripts/recompute-sensitive.mjs <store path> --apply    # edits the records
  *
  * The store path is required and never defaults, so a run cannot touch ~/.pi/memory-md by accident.
- * A flag is cleared only when all three hold: the record was last written before the cutoff, today's
- * detection (the extension's own check) finds nothing in its stored fields, and no logged memory_write
- * for that id passed sensitive:true. Only the `sensitive` line is removed; `updated` and the file's
- * mtime stay as they were, so injection order does not move and other sessions see no change.
+ * A flag is cleared unless a logged memory_write for that id passed sensitive:true (the writer's own
+ * choice), or the extension's current rule would flag the record again (a secret-shaped value in the
+ * description, tags or id). Only the `sensitive` line is removed; `updated` and the file's mtime stay
+ * as they were, so injection order does not move and other sessions see no change.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { readMemoryFile } from "../memoryMdCore.js";
+import { foldLabels, readMemoryFile } from "../memoryMdCore.js";
 import { hasSensitiveMemoryInput } from "../tools.js";
-
-const CUTOFF = "2026-10-13";
 
 const [storeArg, ...flags] = process.argv.slice(2);
 const apply = flags.includes("--apply");
@@ -85,14 +84,12 @@ for (const project of fs.readdirSync(path.join(store, "projects")).sort()) {
     const filePath = path.join(records, file);
     const memory = readMemoryFile(filePath);
     if (memory?.frontmatter.sensitive !== true) continue;
-    const { description, summary, claims, tags, concepts, updated, created, id } = memory.frontmatter;
+    const { description, tags, concepts, updated, created, id } = memory.frontmatter;
     const last = (updated ?? created ?? "").slice(0, 10);
     const keep = [];
-    if (hasSensitiveMemoryInput({ content: memory.content, description, summary, claims, tags, concepts })) {
-      keep.push("still detected by today's rules");
+    if (hasSensitiveMemoryInput({ description, tags: foldLabels(tags, concepts), id })) {
+      keep.push("the current rule flags it: a secret shape in the description, tags or id");
     }
-    if (!last) keep.push("no created/updated date");
-    else if (last >= CUTOFF) keep.push(`written ${last}, on or after ${CUTOFF}`);
     if (explicit.has(id)) keep.push("a logged memory_write passed sensitive:true");
     rows.push({ project, id, filePath, last, description, keep });
   }

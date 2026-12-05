@@ -218,3 +218,14 @@ native toolchains and Linux targets with musl, then upload these release assets:
 - `harness-cli-linux-arm64.sha256`
 - `harness-cli-windows-x64.exe`
 - `harness-cli-windows-x64.exe.sha256`
+
+## One-off maintenance
+
+`recompute-sensitive.mjs` clears stale `sensitive` flags from a memory store: records that were flagged
+by detection rules that read every field and matched words, not value shapes. It takes the store path
+(never a default), prints the list, and only edits with `--apply`.
+
+```bash
+node scripts/recompute-sensitive.mjs /path/to/memory-md          # dry run
+node scripts/recompute-sensitive.mjs /path/to/memory-md --apply  # edits the records
+```
