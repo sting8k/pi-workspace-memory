@@ -34,6 +34,7 @@ import {
   resolveMemoryFile,
   resolveMemoryPath,
   resolveMemoryWriteTarget,
+  splitStoredBody,
   supersededByExists,
   upsertMemoryCatalog,
   validateMemoryContent,
@@ -495,12 +496,17 @@ function assertItemLengths(claims: string[] | undefined, facts: Record<string, M
 }
 
 // The stored file, the same bytes `ls -l` shows. No tolerance: a record this big is several records.
-function assertRecordSize(storedText: string): void {
+// A kept field can be the bulk of it, and the call did not pass it, so each one is named with its size.
+function assertRecordSize(storedText: string, kept: Array<readonly [string, number]> = []): void {
   const bytes = Buffer.byteLength(storedText, "utf-8");
   if (bytes <= MAX_RECORD_BYTES) return;
+  const keptNote = kept.length
+    ? ` Kept from the stored record: ${kept.map(([field, size]) => `${field} ${size} bytes`).join(", ")}; pass an empty value to remove one.`
+    : "";
   throw new Error(
     `record is ${bytes} bytes as stored (max ${MAX_RECORD_BYTES}). ` +
-      "Keep what is current, give each lasting rule its own record, and name the place the rest already lives.",
+      "Keep what is current, give each lasting rule its own record, and name the place the rest already lives." +
+      keptNote,
   );
 }
 
@@ -617,7 +623,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
       const memoryDir = getMemoryDir(settings, ctx.cwd);
 
       try {
-        assertFieldLengths(description, summary);
         // Auto-init: the first write in a project creates records/.
         const missingRoot = fs.existsSync(memoryDir) ? null : missingWorkspaceRoot(ctx.cwd);
         if (missingRoot) {
@@ -628,35 +633,11 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         const initialized = ensureProjectMemoryInitialized(memoryDir);
         if (initialized) recordProjectOrigin(memoryDir, ctx.cwd);
 
-        const hasStructuredFields = Boolean(
-          summary ||
-            concepts?.length ||
-            claims?.length ||
-            Object.keys(facts ?? {}).length ||
-            Object.keys(relations ?? {}).length ||
-            notes,
-        );
-        if (!content && !hasStructuredFields) throw new Error("Either content or structured fields must be provided");
         if (content && (Object.keys(facts ?? {}).length || Object.keys(relations ?? {}).length || notes)) {
           throw new Error("facts, relations, and notes are only generated when content is omitted");
         }
         // One label field: a call that still passes concepts has them normalized and added to the tags.
         const labels = foldLabels(tags, concepts?.map(normalizeLabel).filter(Boolean));
-        const memoryContent =
-          content ??
-          buildStructuredMemoryContent({
-            description,
-            summary,
-            claims,
-            facts,
-            relations,
-            notes,
-          });
-
-        const contentValidation = validateMemoryContent(memoryContent);
-        if (!contentValidation.valid) throw new Error(contentValidation.error);
-        // Items are checked on the input of this write only; stored values on disk are never re-checked.
-        assertItemLengths(claims, parseMemoryFacts(memoryContent).facts);
 
         const legacyPath = resolveMemoryPath(memoryDir, relPath);
         const legacyExists = fs.existsSync(legacyPath);
@@ -696,6 +677,94 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         const beforeRaw = existingPath ? fs.readFileSync(existingPath, "utf-8") : undefined;
         const existing = targetExists ? readMemoryFile(target.filePath) : legacyExisting;
 
+        // An overwrite keeps every content field the call does not pass, so an update can send only what
+        // changes. A field passed empty removes it; a field passed with a value replaces the whole field.
+        const stored = existing && beforeRaw !== undefined ? splitStoredBody(existing) : null;
+        const keptFields: string[] = [];
+        const removedFields: string[] = [];
+        const replacedFields: string[] = [];
+        function effective<T>(
+          name: string,
+          passed: T | undefined,
+          storedValue: T | undefined,
+          empty: (v: T) => boolean,
+        ) {
+          if (passed === undefined) {
+            if (storedValue !== undefined) keptFields.push(name);
+            return storedValue;
+          }
+          if (empty(passed)) {
+            if (storedValue !== undefined) removedFields.push(name);
+            return undefined;
+          }
+          replacedFields.push(name);
+          return passed;
+        }
+        const effSummary = effective(
+          "summary",
+          summary,
+          stored ? existing?.frontmatter.summary : undefined,
+          (v) => !v.trim(),
+        );
+        const effClaims = effective(
+          "claims",
+          claims,
+          stored ? existing?.frontmatter.claims : undefined,
+          (v) => !v.length,
+        );
+        const effFacts = effective(
+          "facts",
+          facts,
+          stored && Object.keys(stored.facts).length ? stored.facts : undefined,
+          (v) => !Object.keys(v).length,
+        );
+        const effRelations = effective(
+          "relations",
+          relations,
+          stored && Object.keys(stored.relations).length ? stored.relations : undefined,
+          (v) => !Object.keys(v).length,
+        );
+        const effNotes = effective("notes", notes, stored?.notes, (v) => !v.trim());
+
+        const keptBytesOf = (field: string): string =>
+          JSON.stringify(
+            { summary: effSummary, claims: effClaims, facts: effFacts, relations: effRelations, notes: effNotes }[
+              field
+            ] ?? "",
+          );
+
+        // The body is only rebuilt when the call passes one of its fields; otherwise it is kept byte for
+        // byte, so nothing stored is reshaped by a write that does not touch it.
+        const bodyPassed = facts !== undefined || relations !== undefined || notes !== undefined;
+        const memoryContent =
+          content ??
+          (stored && !bodyPassed
+            ? (existing?.content ?? "")
+            : buildStructuredMemoryContent({
+                description,
+                summary: effSummary,
+                claims: effClaims,
+                facts: effFacts,
+                relations: effRelations,
+                notes: effNotes,
+              }));
+
+        // A create still needs something beyond the description; an overwrite may carry everything over.
+        if (!stored && !content && !effSummary && !effClaims?.length && !labels.length && !effNotes) {
+          const structured = Object.keys(effFacts ?? {}).length || Object.keys(effRelations ?? {}).length;
+          if (!structured) throw new Error("Either content or structured fields must be provided");
+        }
+
+        // Only this write's input is validated; a kept value is carried as stored, the way a stored value
+        // has never been re-checked. The record limit is the exception and runs on the whole file below.
+        assertFieldLengths(description, summary);
+        const contentValidation = validateMemoryContent(memoryContent);
+        if (!contentValidation.valid) throw new Error(contentValidation.error);
+        assertItemLengths(
+          claims,
+          parseMemoryFacts(content ?? buildStructuredMemoryContent({ description, facts })).facts,
+        );
+
         // Only the writer knows whether a state is a standing truth or the status of work in flight,
         // and the answer decides whether it may ever expire, so a new state has to say.
         if (target.kind === "state" && !existing && !lifespan) {
@@ -734,8 +803,15 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         }
 
         // Relation targets must resolve to a record in this project, checked before any file is touched,
-        // so a typo or a non-record label never lands as a dangling edge.
-        const badRelations = Object.entries(parseMemoryFacts(memoryContent).relations).flatMap(([key, ref]) => {
+        // so a typo or a non-record label never lands as a dangling edge. Only this write's relations are
+        // checked: a kept one is carried as stored, and expiry may have removed what it points at.
+        const passedRelations =
+          content !== undefined
+            ? parseMemoryFacts(content).relations
+            : relations !== undefined
+              ? parseMemoryFacts(buildStructuredMemoryContent({ description, relations })).relations
+              : {};
+        const badRelations = Object.entries(passedRelations).flatMap(([key, ref]) => {
           if (ref.slice(1) === target.id) return [`- ${key} -> ${ref} (points at this record)`];
           return findMemoryFileById(memoryDir, ref) ? [] : [`- ${key} -> ${ref} (not found)`];
         });
@@ -761,8 +837,8 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         const frontmatter: MemoryFrontmatter = {
           ...existing?.frontmatter,
           description,
-          summary,
-          claims,
+          summary: effSummary,
+          claims: effClaims,
           created: existing?.frontmatter.created ?? today,
           updated: today,
           ...((tags || concepts) && { tags: labels }),
@@ -783,7 +859,10 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         delete frontmatter.supersededAt;
 
         // The size limit is checked on the file text itself, built here and written unchanged below.
-        assertRecordSize(stringifyFrontmatter(memoryContent, frontmatter));
+        assertRecordSize(
+          stringifyFrontmatter(memoryContent, frontmatter),
+          keptFields.map((field) => [field, Buffer.byteLength(keptBytesOf(field), "utf-8")] as const),
+        );
 
         // Write-then-mark: the new record is written FIRST, so an interrupted run leaves the new
         // record plus a few not-yet-hidden records (harmless duplication) instead of lost content.

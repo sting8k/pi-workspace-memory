@@ -550,6 +550,41 @@ export function buildStructuredMemoryContent(fields: StructuredMemoryFields & { 
   return lines.length ? `${lines.join("\n")}\n` : "";
 }
 
+/**
+ * The stored body of a record, as the three fields a write can pass: the facts block becomes facts and
+ * relations, and whatever else the body holds becomes the notes. A legacy first line that repeats the
+ * summary or the description is dropped, since both live in frontmatter. Bodies written as raw `content`
+ * keep all their text, but a rebuild normalises it: the remainder comes back under the notes heading.
+ */
+export function splitStoredBody(memory: MemoryFile): {
+  facts: Record<string, MemoryFactValue>;
+  relations: Record<string, string>;
+  notes?: string;
+} {
+  const content = memory.content ?? "";
+  let facts: Record<string, MemoryFactValue> = {};
+  let relations: Record<string, string> = {};
+  let rest = content;
+  try {
+    ({ facts, relations } = parseMemoryFacts(content));
+    const start = content.indexOf(MEMORY_FACTS_START);
+    if (start >= 0) {
+      const end = content.indexOf(MEMORY_FACTS_END) + MEMORY_FACTS_END.length;
+      rest = `${content.slice(0, start)}\n${content.slice(end)}`;
+    }
+  } catch {
+    // An unreadable facts block is not pulled apart: the whole body is carried over as notes.
+  }
+  const { summary, description } = memory.frontmatter;
+  const lines = rest.split("\n");
+  while (lines.length && !lines[0].trim()) lines.shift();
+  if (lines.length && [summary, description].some((value) => value && lines[0] === `# ${value}`)) lines.shift();
+  while (lines.length && !lines[0].trim()) lines.shift();
+  if (lines[0] === "## Notes") lines.shift();
+  const notes = lines.join("\n").trim();
+  return { facts, relations, notes: notes || undefined };
+}
+
 function pushListSection(lines: string[], title: string, values?: string[]): void {
   if (!values?.length) return;
   lines.push("", `## ${title}`, ...values.map((value) => `- ${value}`));

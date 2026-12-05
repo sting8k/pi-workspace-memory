@@ -1130,7 +1130,8 @@ test("memory_write rejects over-long summary and description but not stored long
     assert.equal(fs.statSync(path.join(memoryDir, "records", "state.limits.md")).size, stored);
     fs.rmSync(path.join(memoryDir, "records", "state.limits.md"));
 
-    // a record already over the limit on disk is not re-checked: the next write only has to meet it
+    // a record already over the limit on disk is not re-checked, but an overwrite that keeps its body
+    // still has to fit: the refusal names the kept field, and emptying it brings the record down
     const oversizePath = path.join(memoryDir, "records", "state.oversize.md");
     writeMemoryFile(oversizePath, "x".repeat(20000), {
       id: "state.oversize",
@@ -1139,11 +1140,29 @@ test("memory_write rejects over-long summary and description but not stored long
       lifespan: "standing",
     });
     upsertMemoryCatalog(memoryDir, oversizePath);
+    const keptTooBig = await write({
+      path: "state/oversize.md",
+      kind: "state",
+      description: "Oversize trimmed",
+      claims: ["now small"],
+    });
+    assert.match(keptTooBig.content[0].text, /Kept from the stored record: notes \d{5} bytes; pass an empty value/);
+    assert.equal(
+      fs.statSync(oversizePath).size,
+      20000 +
+        stringifyFrontmatter("", {
+          id: "state.oversize",
+          kind: "state",
+          description: "Oversize",
+          lifespan: "standing",
+        }).length,
+    );
     const shrunk = await write({
       path: "state/oversize.md",
       kind: "state",
       description: "Oversize trimmed",
       claims: ["now small"],
+      notes: "",
     });
     assert.notEqual(shrunk.details?.error, true);
     assert.ok(fs.statSync(oversizePath).size < 8 * 1024);
@@ -1164,6 +1183,179 @@ test("memory_write rejects over-long summary and description but not stored long
     });
     assert.doesNotMatch(overwrite.content[0].text, /limit 300/);
     assert.match(fs.readFileSync(path.join(memoryDir, "records", "state.legacy.md"), "utf-8"), /fresh/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an overwrite keeps every content field the call does not pass, and an empty value removes one", async () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const { pi, tools } = fakePi();
+    registerMemoryWrite(pi, settings);
+    const memoryDir = getMemoryDir(settings, workspace);
+    const write = (args) => tools.get("memory_write").execute("w", args, toolSignal(), () => {}, { cwd: workspace });
+    const read = () => readMemoryFile(path.join(memoryDir, "records", "state.runtime.md"));
+
+    await write({ path: "events/target.md", kind: "event", description: "Relation target", claims: ["t"] });
+    await write({
+      path: "state/runtime.md",
+      kind: "state",
+      lifespan: "standing",
+      description: "Runtime",
+      summary: "How the runtime is wired",
+      claims: ["one", "two"],
+      facts: { port: 8080, mode: "live" },
+      relations: { related: "@event.target" },
+      notes: "Evidence stays here.",
+    });
+
+    // passing only facts replaces the whole facts field and leaves everything else as stored
+    const partial = await write({
+      path: "state/runtime.md",
+      kind: "state",
+      description: "Runtime",
+      facts: { port: 9090 },
+    });
+    assert.notEqual(partial.details?.error, true);
+    let stored = read();
+    assert.equal(stored.frontmatter.summary, "How the runtime is wired");
+    assert.deepEqual(stored.frontmatter.claims, ["one", "two"]);
+    assert.match(stored.content, /port = 9090/);
+    assert.doesNotMatch(stored.content, /mode/);
+    assert.match(stored.content, /relation\.related -> @event\.target/);
+    assert.match(stored.content, /Evidence stays here\./);
+
+    // a kept relation survives even when its target is gone
+    fs.rmSync(path.join(memoryDir, "records", "event.target.md"));
+    await write({ path: "state/runtime.md", kind: "state", description: "Runtime", notes: "Still here." });
+    stored = read();
+    assert.match(stored.content, /relation\.related -> @event\.target/);
+    assert.match(stored.content, /Still here\./);
+
+    // an empty value removes its field; the others stay
+    await write({ path: "state/runtime.md", kind: "state", description: "Runtime", summary: "", claims: [] });
+    stored = read();
+    assert.equal(stored.frontmatter.summary, undefined);
+    assert.equal(stored.frontmatter.claims, undefined);
+    assert.match(stored.content, /port = 9090/);
+    await write({ path: "state/runtime.md", kind: "state", description: "Runtime", facts: {}, relations: {} });
+    stored = read();
+    assert.doesNotMatch(stored.content, /port = 9090/);
+    assert.doesNotMatch(stored.content, /relation\./);
+    assert.match(stored.content, /Still here\./);
+
+    // a kept over-long claim does not refuse a write that passes neither it nor the summary
+    const longClaim = "c".repeat(900);
+    writeMemoryFile(path.join(memoryDir, "records", "state.legacy-items.md"), "", {
+      id: "state.legacy-items",
+      kind: "state",
+      description: "Legacy items",
+      summary: "s".repeat(400),
+      claims: [longClaim],
+      lifespan: "standing",
+    });
+    upsertMemoryCatalog(memoryDir, path.join(memoryDir, "records", "state.legacy-items.md"));
+    const carried = await write({ path: "state/legacy-items.md", kind: "state", description: "Legacy items, now" });
+    assert.notEqual(carried.details?.error, true);
+    const legacy = readMemoryFile(path.join(memoryDir, "records", "state.legacy-items.md"));
+    assert.deepEqual(legacy.frontmatter.claims, [longClaim]);
+    assert.equal(legacy.frontmatter.summary.length, 400);
+    // but a passed over-long claim is still refused
+    const refused = await write({
+      path: "state/legacy-items.md",
+      kind: "state",
+      description: "Legacy items",
+      claims: ["c".repeat(661)],
+    });
+    assert.match(refused.content[0].text, /too long: claim 1 \(661 chars\)/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a partial body update carries every stored body shape over without losing or doubling a line", async () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const { pi, tools } = fakePi();
+    registerMemoryWrite(pi, settings);
+    const memoryDir = getMemoryDir(settings, workspace);
+    const write = (args) => tools.get("memory_write").execute("w", args, toolSignal(), () => {}, { cwd: workspace });
+    const factsBlock = [MEMORY_FACTS_START, "port = 8080", MEMORY_FACTS_END].join("\n");
+
+    // the shapes the real store holds, by what their first line and their remainder are
+    const shapes = [
+      { name: "new format", body: `${factsBlock}\n\n## Notes\nEvidence line.\n`, head: {} },
+      {
+        name: "notes with further sections",
+        body: `${factsBlock}\n\n## Notes\nFirst.\n\n## Evidence\nSecond.\n`,
+        head: {},
+      },
+      {
+        name: "legacy summary line",
+        body: `# A stored summary\n\n${factsBlock}\n\nTail prose.\n`,
+        head: { summary: "A stored summary" },
+      },
+      { name: "legacy description line", body: `# Legacy title\n\n${factsBlock}\n`, head: {} },
+      { name: "other title kept", body: `# A real document title\n\nBody prose.\n`, head: {} },
+      { name: "prose before the facts block", body: `Intro prose.\n\n${factsBlock}\n\nAfter prose.\n`, head: {} },
+      { name: "no facts block", body: "Just free Markdown.\n\n- a list item\n", head: {} },
+      { name: "empty remainder", body: `${factsBlock}\n`, head: {} },
+    ];
+
+    for (const [index, shape] of shapes.entries()) {
+      const id = `state.shape-${index}`;
+      const filePath = path.join(memoryDir, "records", `${id}.md`);
+      writeMemoryFile(filePath, shape.body, {
+        id,
+        kind: "state",
+        description: "Legacy title",
+        lifespan: "standing",
+        ...shape.head,
+      });
+      upsertMemoryCatalog(memoryDir, filePath);
+      const before = fs.readFileSync(filePath, "utf-8");
+
+      // no body field passed: the file keeps its body byte for byte
+      await write({ path: `state/shape-${index}.md`, kind: "state", description: "Legacy title" });
+      assert.equal(readMemoryFile(filePath).content, shape.body.replace(/^\n+/, ""), `${shape.name}: body kept`);
+      assert.ok(before.length > 0);
+
+      // one body field passed: the remainder survives, the matching first line does not come back
+      const result = await write({
+        path: `state/shape-${index}.md`,
+        kind: "state",
+        description: "Legacy title",
+        facts: { port: 9090 },
+      });
+      assert.notEqual(result.details?.error, true, `${shape.name}: partial write`);
+      const after = readMemoryFile(filePath).content;
+      const dropped = [shape.head.summary, "Legacy title"].filter(Boolean).map((value) => `# ${value}`);
+      for (const line of shape.body.split("\n")) {
+        const text = line.trim();
+        if (!text || text.startsWith("<!-- memory:facts") || text === "port = 8080" || text === "## Notes") continue;
+        if (dropped.includes(text)) {
+          assert.ok(!after.includes(text), `${shape.name}: ${text} dropped`);
+          continue;
+        }
+        assert.equal(after.split(text).length - 1, 1, `${shape.name}: ${text} once`);
+      }
+      assert.equal(
+        after.split("## Notes").length - 1,
+        after.includes("## Notes") ? 1 : 0,
+        `${shape.name}: one heading`,
+      );
+      assert.match(after, /port = 9090/, `${shape.name}: new facts`);
+
+      // a second partial write moves nothing
+      await write({
+        path: `state/shape-${index}.md`,
+        kind: "state",
+        description: "Legacy title",
+        facts: { port: 9090 },
+      });
+      assert.equal(readMemoryFile(filePath).content, after, `${shape.name}: stable`);
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
