@@ -498,9 +498,8 @@ function assertItemLengths(claims: string[] | undefined, facts: Record<string, M
 function assertRecordSize(storedText: string): void {
   const bytes = Buffer.byteLength(storedText, "utf-8");
   if (bytes <= MAX_RECORD_BYTES) return;
-  const asKb = (value: number) => `${(value / 1024).toFixed(1)} KB`;
   throw new Error(
-    `record is ${bytes} bytes as stored, ${asKb(bytes)} (max ${MAX_RECORD_BYTES} bytes, ${asKb(MAX_RECORD_BYTES)}). ` +
+    `record is ${bytes} bytes as stored (max ${MAX_RECORD_BYTES}). ` +
       "Keep what is current, give each lasting rule its own record, and name the place the rest already lives.",
   );
 }

@@ -1125,10 +1125,7 @@ test("memory_write rejects over-long summary and description but not stored long
     const stored = fs.statSync(recordPath).size;
     assert.equal(stored, 8192);
     const tooBig = await write(sized(padding + 1));
-    assert.match(
-      tooBig.content[0].text,
-      /record is \d+ bytes as stored, \d+\.\d KB \(max 8192 bytes, 8\.0 KB\).*own record/,
-    );
+    assert.match(tooBig.content[0].text, /record is 8193 bytes as stored \(max 8192\).*own record/);
     // the rejected write left the record that was already there untouched
     assert.equal(fs.statSync(path.join(memoryDir, "records", "state.limits.md")).size, stored);
     fs.rmSync(path.join(memoryDir, "records", "state.limits.md"));
@@ -1321,7 +1318,9 @@ test("memory_write merge writes the distill, supersedes targets, and skips alrea
   const { root, workspace, settings } = fixture();
   try {
     const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
+    // the ids reported to index.ts: only these are absorbed into the change-notice baseline
+    const reported = [];
+    registerMemoryWrite(pi, settings, (...ids) => reported.push(...ids));
     registerMemorySearch(pi, settings);
     const signal = toolSignal();
     const cwd = { cwd: workspace };
@@ -1378,6 +1377,8 @@ test("memory_write merge writes the distill, supersedes targets, and skips alrea
     assert.match(result.content[0].text, /Superseded: @event\.e1, @event\.e2, @event\.e3/);
     assert.match(result.content[0].text, /Skipped: @event\.e0 \(already superseded by @event\.super\)/);
     assert.deepEqual(result.details.superseded, ["event.e1", "event.e2", "event.e3"]);
+    // the write reports the record it wrote and every record it marked superseded
+    assert.deepEqual(reported.slice(-4), ["state.incidents", "event.e1", "event.e2", "event.e3"]);
     assert.deepEqual(result.details.skipped, [{ id: "event.e0", reason: "already superseded by @event.super" }]);
 
     // distill exists first; marked records carry supersededBy pointing at it
@@ -1395,6 +1396,7 @@ test("memory_write merge writes the distill, supersedes targets, and skips alrea
     assert.ok(!context.includes("event.e1"));
 
     // validation: a missing supersede id aborts before anything is written
+    const beforeBad = reported.length;
     const bad = await tools
       .get("memory_write")
       .execute(
@@ -1406,6 +1408,8 @@ test("memory_write merge writes the distill, supersedes targets, and skips alrea
       );
     assert.match(bad.content[0].text, /Memory ID not found: @event\.nope/);
     assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.bad.md")));
+    // a rejected write changed nothing, so it reports no id and the next notice stays truthful
+    assert.equal(reported.length, beforeBad);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

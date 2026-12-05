@@ -48,4 +48,4 @@ Tradeoffs:
 - Replayed against the logged `memory_write` calls of October to December, some calls that succeeded before would now be rejected and have to be resent as several records or with the detail left where it lives; the numbers are in the handback for this change.
 - A caller that writes a long report as one record has to decide what the record keeps; the tool does not split it and does not verify the place a claim names.
 - The 46 records already over the limit keep their size until someone writes them again; until then each is named in the change notice when it changes and in every read of it.
-- A session that writes a record through `memory_write` and then edits the same record's file directly in the same turn sees nothing about that edit: the id was absorbed. Editing a different record is reported.
+- A session that writes a record through `memory_write` and then edits the same record's file directly in the same turn sees nothing about that edit, the size warning included: the id was absorbed. Editing a different record is reported.

@@ -117,12 +117,14 @@ test("identical signatures produce no delta", () => {
 });
 
 test("notice rendering: marks, sensitive masking, pruned label, cap", () => {
+  // the shape the catalog really stores, size included
   const entry = (id, description, sensitive = false) => ({
     id,
     kind: "event",
     description,
     sensitive,
     mtimeMs: 1,
+    size: 512,
   });
 
   const delta = {
@@ -171,14 +173,19 @@ test("a record over the size limit is named in the change notice and in a read, 
   fs.appendFileSync(small, "x");
   const delta = diffCatalogSignatures(before, readCatalogSignature(memoryDir));
   const notice = renderUpdateNotice(delta, new Set());
-  assert.match(
-    notice,
-    /~ @state\.ledger — Work ledger \(\d+\.\d KB stored, over the 8\.0 KB record limit: memory_write refuses/,
-  );
+  assert.match(notice, /~ @state\.ledger — Work ledger \(\d+ bytes stored, over the 8192 limit: memory_write refuses/);
   assert.match(notice, /~ @state\.small — Small note$/m);
 
-  assert.match(formatMemoryRead(readMemoryFile(ledger)), /\(\d+\.\d KB stored, over the 8\.0 KB record limit/);
-  assert.doesNotMatch(formatMemoryRead(readMemoryFile(small)), /record limit/);
+  assert.match(formatMemoryRead(readMemoryFile(ledger)), /\(\d+ bytes stored, over the 8192 limit/);
+  assert.doesNotMatch(formatMemoryRead(readMemoryFile(small)), /bytes stored, over the/);
+
+  // the warning uses the same edge as the write check: exactly the limit is still within it
+  const atLimit = writeRecord(memoryDir, "state.edge", "At the limit");
+  fs.appendFileSync(atLimit, "x".repeat(MAX_RECORD_BYTES - fs.statSync(atLimit).size));
+  assert.equal(fs.statSync(atLimit).size, MAX_RECORD_BYTES);
+  assert.doesNotMatch(formatMemoryRead(readMemoryFile(atLimit)), /bytes stored, over the/);
+  fs.appendFileSync(atLimit, "x");
+  assert.match(formatMemoryRead(readMemoryFile(atLimit)), /8193 bytes stored, over the 8192 limit/);
 });
 
 test("own tool writes are absorbed per record, a direct edit in the same turn is still reported", () => {
@@ -200,6 +207,6 @@ test("own tool writes are absorbed per record, a direct edit in the same turn is
     delta.updated.map((entry) => entry.id),
     ["state.edited"],
   );
-  assert.match(renderUpdateNotice(delta, new Set()), /over the 8\.0 KB record limit/);
+  assert.match(renderUpdateNotice(delta, new Set()), /bytes stored, over the 8192 limit/);
   assert.ok(workspace && settings);
 });

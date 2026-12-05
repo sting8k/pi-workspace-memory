@@ -307,12 +307,10 @@ export function loadSettings(): MemoryMdSettings {
  */
 export const MAX_RECORD_BYTES = 8 * 1024;
 
-const asKb = (bytes: number) => `${(bytes / 1024).toFixed(1)} KB`;
-
-/** Stored size against the limit, or null when the record is within it (or its size is unknown). */
-export function recordOversize(bytes: number | undefined): string | null {
-  if (!(Number(bytes) > MAX_RECORD_BYTES)) return null;
-  return `${asKb(Number(bytes))} stored, over the ${asKb(MAX_RECORD_BYTES)} record limit: memory_write refuses it at this size, so bring it down to what is current`;
+/** Stored size against the limit, or null when the record is within it. */
+export function recordOversize(bytes: number): string | null {
+  if (bytes <= MAX_RECORD_BYTES) return null;
+  return `${bytes} bytes stored, over the ${MAX_RECORD_BYTES} limit: memory_write refuses it at this size, so bring it down to what is current`;
 }
 
 export const MEMORY_FACTS_START = "<!-- memory:facts:v1 -->";
