@@ -11,6 +11,7 @@ import {
   buildStructuredMemoryContent,
   createMemoryId,
   deleteMemoryFile,
+  ensureProjectMemoryInitialized,
   expireUnusedMemory,
   findMemoryFileById,
   formatMemoryRead,
@@ -25,9 +26,11 @@ import {
   parseMemoryFacts,
   readMemoryFile,
   rebuildMemoryCatalog,
+  recordProjectOrigin,
   resolveMemoryPath,
   resolveMemoryWriteTarget,
   sweepPrunableMemory,
+  takeFollowNotice,
   upsertMemoryCatalog,
   validateMemoryContent,
   writeMemoryFile,
@@ -75,6 +78,42 @@ function fakePi({ rawWrite = false } = {}) {
     },
   };
 }
+
+// Folder stat that does not depend on the host filesystem: overlayfs and some others report no creation time.
+const stat = (dir) => {
+  try {
+    const s = fs.statSync(dir, { bigint: true });
+    return { dev: s.dev, ino: s.ino, birthtimeNs: s.birthtimeNs || 1n };
+  } catch {
+    return null;
+  }
+};
+const noBirthtime = (dir) => {
+  const s = stat(dir);
+  return s && { ...s, birthtimeNs: 0n };
+};
+
+function project(parent, name) {
+  const dir = path.join(parent, name);
+  fs.mkdirSync(path.join(dir, ".git"), { recursive: true });
+  return dir;
+}
+
+// What the first memory_write in a folder does to the store, minus the record itself.
+function remember(settings, workspace, statDir = stat) {
+  const dir = getMemoryDir(settings, workspace, statDir);
+  ensureProjectMemoryInitialized(dir);
+  recordProjectOrigin(dir, workspace, statDir);
+  fs.writeFileSync(path.join(dir, "records", "state.mark.md"), workspace);
+  return dir;
+}
+
+const readOrigin = (dir) => JSON.parse(fs.readFileSync(path.join(dir, ".origin.json"), "utf-8"));
+const owner = (dir) => fs.readFileSync(path.join(dir, "records", "state.mark.md"), "utf-8");
+const projectsOf = (settings) => {
+  const dir = path.join(settings.localPath, "projects");
+  return fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
+};
 
 initTheme(undefined, false);
 
@@ -345,13 +384,12 @@ test("project memory is scoped to the Git root slug", () => {
 test("a linked git worktree shares the main checkout's memory; a submodule keeps its own", () => {
   const { root, workspace, settings } = fixture();
   try {
+    const mainDir = remember(settings, workspace);
     const worktree = path.join(root, "My Project-feature");
     fs.mkdirSync(path.join(worktree, "src"), { recursive: true });
     fs.writeFileSync(path.join(worktree, ".git"), `gitdir: ${path.join(workspace, ".git", "worktrees", "feature")}\n`);
-    assert.equal(
-      getMemoryDir(settings, path.join(worktree, "src")),
-      path.join(settings.localPath, "projects", "my-project"),
-    );
+    assert.equal(getMemoryDir(settings, path.join(worktree, "src")), mainDir);
+    assert.equal(readOrigin(mainDir).path, workspace);
 
     const submodule = path.join(workspace, "vendor", "lib");
     fs.mkdirSync(submodule, { recursive: true });
@@ -2530,6 +2568,311 @@ test("opening one project sweeps aged tombstones in the others", () => {
     buildMemoryContext(settings, workspace);
     assert.equal(fs.existsSync(tomb), false);
     assert.equal(fs.existsSync(path.join(other, "records", "state.a.md")), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the first memory_write records which folder the project memory belongs to", async () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const { pi, tools } = fakePi();
+    registerMemoryWrite(pi, settings);
+    await tools
+      .get("memory_write")
+      .execute(
+        "w",
+        { path: "events/first.md", kind: "event", description: "First", content: "# First\n" },
+        new AbortController().signal,
+        () => {},
+        { cwd: workspace },
+      );
+    assert.equal(readOrigin(getMemoryDir(settings, workspace)).path, workspace);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("renaming the folder in place carries its memory to the new name, once announced", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const oldDir = remember(settings, workspace);
+    const renamed = path.join(root, "Brand New Name");
+    fs.renameSync(workspace, renamed);
+    const dir = getMemoryDir(settings, renamed, stat);
+    assert.equal(dir, path.join(settings.localPath, "projects", "brand-new-name"));
+    assert.equal(owner(dir), workspace);
+    assert.equal(fs.existsSync(oldDir), false);
+    assert.equal(readOrigin(dir).path, renamed);
+    const notice = takeFollowNotice();
+    assert.ok(notice?.includes(workspace) && notice.includes(renamed));
+    assert.equal(takeFollowNotice(), null);
+    assert.equal(getMemoryDir(settings, renamed, stat), dir);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("moving the folder to another parent keeps its memory and updates the record", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const oldDir = remember(settings, workspace);
+    const elsewhere = path.join(root, "elsewhere");
+    fs.mkdirSync(elsewhere);
+    const moved = path.join(elsewhere, "My Project");
+    fs.renameSync(workspace, moved);
+    const dir = getMemoryDir(settings, moved, stat);
+    assert.equal(dir, oldDir);
+    assert.equal(readOrigin(dir).path, moved);
+    takeFollowNotice();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a folder renamed onto a name another project already uses keeps its memory where it is", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const first = remember(settings, workspace);
+    const other = project(root, "taken");
+    const takenDir = remember(settings, other);
+    const renamed = path.join(root, "sub", "Taken");
+    fs.mkdirSync(path.dirname(renamed));
+    fs.renameSync(workspace, renamed);
+    assert.equal(getMemoryDir(settings, renamed, stat), first);
+    assert.equal(readOrigin(first).path, renamed);
+    assert.equal(owner(takenDir), other);
+    takeFollowNotice();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a folder re-cloned at the same path is still followed when it is renamed later", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const dir = remember(settings, workspace);
+    const keep = project(root, "keep-alive");
+    fs.rmSync(workspace, { recursive: true });
+    project(root, "My Project");
+    assert.equal(getMemoryDir(settings, workspace, stat), dir);
+    const renamed = path.join(root, "Renamed");
+    fs.renameSync(workspace, renamed);
+    assert.equal(getMemoryDir(settings, renamed, stat), path.join(settings.localPath, "projects", "renamed"));
+    assert.equal(owner(path.join(settings.localPath, "projects", "renamed")), workspace);
+    assert.ok(keep);
+    takeFollowNotice();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("two memory directories carrying one fingerprint are not followed", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const dir = remember(settings, workspace);
+    fs.cpSync(dir, path.join(settings.localPath, "projects", "hand-copy"), { recursive: true });
+    const renamed = path.join(root, "Renamed");
+    fs.renameSync(workspace, renamed);
+    assert.equal(getMemoryDir(settings, renamed, stat), path.join(settings.localPath, "projects", "renamed"));
+    assert.equal(takeFollowNotice(), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a folder that cannot be stat'ed leaves the recorded fingerprint alone", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const dir = remember(settings, workspace);
+    const before = fs.readFileSync(path.join(dir, ".origin.json"), "utf-8");
+    assert.equal(
+      getMemoryDir(settings, workspace, () => null),
+      dir,
+    );
+    assert.equal(fs.readFileSync(path.join(dir, ".origin.json"), "utf-8"), before);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a folder whose own stat fails keeps the memory recorded for its path", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    remember(settings, workspace);
+    const twin = project(path.join(root, "twin"), "My Project");
+    const twinDir = remember(settings, twin);
+    const denied = (folder) => {
+      if (folder === twin) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return stat(folder);
+    };
+    assert.equal(getMemoryDir(settings, twin, denied), twinDir);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a recorded folder that fails to stat with a permission error still counts as there", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const dir = remember(settings, workspace);
+    const twin = project(path.join(root, "twin"), "My Project");
+    const denied = (folder) => {
+      if (folder === workspace) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return stat(folder);
+    };
+    assert.equal(getMemoryDir(settings, twin, denied), path.join(settings.localPath, "projects", "my-project-2"));
+    assert.equal(readOrigin(dir).path, workspace);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("memory_write refuses to start memory for a folder that no longer exists", async () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const gone = path.join(root, "vanished");
+    const { pi, tools } = fakePi();
+    registerMemoryWrite(pi, settings);
+    const result = await tools
+      .get("memory_write")
+      .execute(
+        "w",
+        { path: "events/x.md", kind: "event", description: "X", content: "# X\n" },
+        new AbortController().signal,
+        () => {},
+        { cwd: gone },
+      );
+    assert.equal(result.details.error, true);
+    assert.deepEqual(projectsOf(settings), []);
+    assert.ok(workspace);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("two live folders with one name, a copy included, keep separate memory", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const original = remember(settings, workspace);
+    const copy = path.join(root, "copies", "My Project");
+    fs.mkdirSync(path.dirname(copy));
+    fs.cpSync(workspace, copy, { recursive: true });
+    assert.equal(getMemoryDir(settings, copy, stat), path.join(settings.localPath, "projects", "my-project-2"));
+    assert.equal(fs.existsSync(path.join(settings.localPath, "projects", "my-project-2")), false);
+    const second = remember(settings, copy);
+    assert.equal(owner(original), workspace);
+    assert.equal(owner(second), copy);
+    assert.equal(getMemoryDir(settings, workspace, stat), original);
+    assert.equal(getMemoryDir(settings, copy, stat), second);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a read in a folder without memory creates no project directory", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    remember(settings, workspace);
+    const twin = project(path.join(root, "twin"), "My Project");
+    const before = projectsOf(settings);
+    assert.equal(buildMemoryContext(settings, twin), "");
+    getMemoryDir(settings, twin, stat);
+    assert.deepEqual(projectsOf(settings), before);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a memory directory with no origin record is taken by name and recorded", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const dir = path.join(settings.localPath, "projects", "my-project");
+    fs.mkdirSync(path.join(dir, "records"), { recursive: true });
+    assert.equal(getMemoryDir(settings, workspace, stat), dir);
+    assert.equal(readOrigin(dir).path, workspace);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an unreadable origin record falls back to the name and is rewritten", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const dir = remember(settings, workspace);
+    fs.writeFileSync(path.join(dir, ".origin.json"), "{ not json");
+    assert.equal(getMemoryDir(settings, workspace, stat), dir);
+    assert.equal(readOrigin(dir).path, workspace);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("memory whose recorded folder is gone goes to the folder that now has the name", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const dir = remember(settings, workspace);
+    const reclone = project(path.join(root, "reclone"), "My Project");
+    fs.rmSync(workspace, { recursive: true });
+    assert.equal(getMemoryDir(settings, reclone, stat), dir);
+    assert.equal(readOrigin(dir).path, reclone);
+    assert.equal(takeFollowNotice(), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a same-name folder takes the memory of a gone same-name folder, skipping a live owner", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    remember(settings, workspace);
+    const second = project(path.join(root, "b"), "My Project");
+    const secondDir = remember(settings, second);
+    const third = project(path.join(root, "c"), "My Project");
+    fs.rmSync(second, { recursive: true });
+    assert.equal(getMemoryDir(settings, third, stat), secondDir);
+    assert.equal(readOrigin(secondDir).path, third);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a numbered directory with no origin record is skipped, it may belong to a folder really named so", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    remember(settings, workspace);
+    const legacy = path.join(settings.localPath, "projects", "my-project-2");
+    fs.mkdirSync(path.join(legacy, "records"), { recursive: true });
+    const twin = project(path.join(root, "twin"), "My Project");
+    assert.equal(getMemoryDir(settings, twin, stat), path.join(settings.localPath, "projects", "my-project-3"));
+    assert.equal(fs.existsSync(path.join(legacy, ".origin.json")), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the same folder reached through a symlink uses its memory", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const dir = remember(settings, workspace);
+    const link = path.join(root, "shortcut");
+    fs.symlinkSync(workspace, link);
+    assert.equal(getMemoryDir(settings, link, stat), dir);
+    assert.equal(readOrigin(dir).path, workspace);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("without a creation time a renamed folder is not followed", () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const oldDir = remember(settings, workspace, noBirthtime);
+    const renamed = path.join(root, "Renamed");
+    fs.renameSync(workspace, renamed);
+    assert.equal(getMemoryDir(settings, renamed, noBirthtime), path.join(settings.localPath, "projects", "renamed"));
+    assert.equal(owner(oldDir), workspace);
+    assert.equal(takeFollowNotice(), null);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

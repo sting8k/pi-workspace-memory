@@ -26,12 +26,14 @@ import {
   parseMemoryFacts,
   readMemoryFile,
   rebuildMemoryCatalog,
+  recordProjectOrigin,
   resolveMemoryFile,
   resolveMemoryPath,
   resolveMemoryWriteTarget,
   supersededByExists,
   upsertMemoryCatalog,
   validateMemoryContent,
+  workspaceRootExists,
   writeMemoryFile,
 } from "./memoryMdCore.js";
 import { searchMemoryFiles } from "./search-engine.js";
@@ -559,7 +561,11 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
       try {
         assertFieldLengths(description, summary);
         // Auto-init: the first write in a project creates records/.
+        if (!fs.existsSync(memoryDir) && !workspaceRootExists(ctx.cwd)) {
+          throw new Error("the project folder no longer exists, so no new project memory is started for it");
+        }
         const initialized = ensureProjectMemoryInitialized(memoryDir);
+        if (initialized) recordProjectOrigin(memoryDir, ctx.cwd);
 
         const hasStructuredFields = Boolean(
           summary ||

@@ -88,9 +88,184 @@ export function getProjectSlug(cwd: string): string {
   return toProjectSlug(path.basename(findWorkspaceRoot(cwd)));
 }
 
-export function getMemoryDir(settings: MemoryMdSettings, cwd: string): string {
+/**
+ * Which folder owns which memory directory. Each project directory keeps an origin record: the
+ * workspace root's path and its folder fingerprint (inode + creation time; the device number is not
+ * kept, it can change between boots). A renamed or moved folder keeps its fingerprint, so its memory
+ * follows it; two live folders with the same name get separate directories.
+ */
+const ORIGIN_FILE = ".origin.json";
+
+interface FolderStat {
+  dev: bigint;
+  ino: bigint;
+  birthtimeNs: bigint;
+}
+/** Null when the folder is gone (ENOENT/ENOTDIR); any other failure throws. Injectable for tests. */
+export type StatFolder = (dir: string) => FolderStat | null;
+
+const statFolder: StatFolder = (dir) => {
+  try {
+    const { dev, ino, birthtimeNs } = fs.statSync(dir, { bigint: true });
+    return { dev, ino, birthtimeNs };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw error;
+  }
+};
+
+interface MemoryOrigin {
+  path: string;
+  ino: string;
+  birthtimeNs: string;
+}
+
+function readOrigin(memoryDir: string): MemoryOrigin | null {
+  try {
+    const origin = JSON.parse(fs.readFileSync(path.join(memoryDir, ORIGIN_FILE), "utf-8"));
+    const valid = [origin?.path, origin?.ino, origin?.birthtimeNs].every((value) => typeof value === "string");
+    return valid ? origin : null;
+  } catch {
+    return null;
+  }
+}
+
+// Only ever writes into a directory that exists (a read must not create a project), and never
+// without a fingerprint.
+function writeOrigin(memoryDir: string, root: string, here: FolderStat | null): void {
+  if (!here) return;
+  try {
+    const origin: MemoryOrigin = { path: root, ino: String(here.ino), birthtimeNs: String(here.birthtimeNs) };
+    fs.writeFileSync(path.join(memoryDir, ORIGIN_FILE), `${JSON.stringify(origin)}\n`);
+  } catch {
+    // Recording the origin is never allowed to break a read or a write.
+  }
+}
+
+/** Records the workspace root in a project directory the first write just created. */
+export function recordProjectOrigin(memoryDir: string, cwd: string, statDir: StatFolder = statFolder): void {
+  const root = findWorkspaceRoot(cwd);
+  try {
+    writeOrigin(memoryDir, root, statDir(root));
+  } catch {
+    // No fingerprint, no record.
+  }
+}
+
+/** False when the workspace root cannot be stat'ed (deleted or renamed away under a running session). */
+export function workspaceRootExists(cwd: string, statDir: StatFolder = statFolder): boolean {
+  try {
+    return statDir(findWorkspaceRoot(cwd)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+let followNotice: string | null = null;
+
+/** The one-time "memory followed the folder" text, once per follow. */
+export function takeFollowNotice(): string | null {
+  const notice = followNotice;
+  followNotice = null;
+  return notice;
+}
+
+function resolveProjectName(projectsDir: string, root: string, statDir: StatFolder): string {
+  const slug = toProjectSlug(path.basename(root));
+  const dirOf = (name: string) => path.join(projectsDir, name);
+  const look = (folder: string) => {
+    try {
+      return statDir(folder);
+    } catch {
+      return null;
+    }
+  };
+  // Only a clean "not found" counts as gone; a permission or I/O error means it may still be there.
+  const isGone = (folder: string) => {
+    try {
+      return statDir(folder) === null;
+    } catch {
+      return false;
+    }
+  };
+  const here = look(root);
+  const isHere = (folder: string) => {
+    if (folder === root) return true;
+    const other = here && look(folder);
+    return Boolean(other && here && other.dev === here.dev && other.ino === here.ino);
+  };
+  const sameFingerprint = (origin: MemoryOrigin) =>
+    here !== null && origin.ino === String(here.ino) && origin.birthtimeNs === String(here.birthtimeNs);
+
+  // 1. Mine: the record names this folder, or a folder that is this one right now (symlink, letter case).
+  // The record is refreshed when its fingerprint is stale, so a re-clone at the same path can still be
+  // followed after a later rename. (A folder reached by another spelling has the same fingerprint: no write.)
+  const mine = (name: string) => {
+    const origin = readOrigin(dirOf(name));
+    if (!origin || !isHere(origin.path)) return false;
+    if (here && !sameFingerprint(origin)) writeOrigin(dirOf(name), root, here);
+    return true;
+  };
+  if (mine(slug)) return slug;
+  let others: string[] = [];
+  try {
+    others = fs
+      .readdirSync(projectsDir)
+      .filter((name) => name !== slug)
+      .sort();
+  } catch {
+    // No projects yet.
+  }
+  for (const name of others) if (mine(name)) return name;
+
+  // 2. Followed: the recorded folder is gone and this one has its fingerprint; exactly one directory may
+  // qualify. Never without a creation time: an inode alone is reused after a delete.
+  if (here && here.birthtimeNs !== 0n) {
+    const qualifying = [slug, ...others].flatMap((name) => {
+      const origin = readOrigin(dirOf(name));
+      return origin && sameFingerprint(origin) && isGone(origin.path) ? [{ name, origin }] : [];
+    });
+    if (qualifying.length === 1) {
+      const { name, origin } = qualifying[0];
+      let target = name;
+      if (name !== slug && !fs.existsSync(dirOf(slug))) {
+        try {
+          fs.renameSync(dirOf(name), dirOf(slug));
+          target = slug;
+        } catch {
+          // Lost a race or cannot rename: keep the directory where it is (or where the winner put it).
+          if (!fs.existsSync(dirOf(name)) && fs.existsSync(dirOf(slug))) target = slug;
+        }
+      }
+      writeOrigin(dirOf(target), root, here);
+      followNotice = `Memory followed the folder: ${origin.path} -> ${root}`;
+      return target;
+    }
+  }
+
+  // 3. By name: the first of slug, slug-2, slug-3... that is free. A name is free when its directory is
+  // missing or its recorded folder is gone; with no record only the bare slug is free (a slug-N without
+  // one may be the legacy memory of a live folder really named slug-N).
+  for (let n = 1; ; n++) {
+    const name = n === 1 ? slug : `${slug}-${n}`;
+    if (!fs.existsSync(dirOf(name))) return name;
+    const origin = readOrigin(dirOf(name));
+    if (origin ? isGone(origin.path) : n === 1) {
+      writeOrigin(dirOf(name), root, here);
+      return name;
+    }
+  }
+}
+
+export function getMemoryDir(settings: MemoryMdSettings, cwd: string, statDir: StatFolder = statFolder): string {
   localPath = expandPath(settings.localPath || DEFAULT_LOCAL_PATH);
-  return path.join(localPath, "projects", getProjectSlug(cwd));
+  const projectsDir = path.join(localPath, "projects");
+  try {
+    return path.join(projectsDir, resolveProjectName(projectsDir, findWorkspaceRoot(cwd), statDir));
+  } catch {
+    return path.join(projectsDir, getProjectSlug(cwd));
+  }
 }
 
 export function loadSettings(): MemoryMdSettings {

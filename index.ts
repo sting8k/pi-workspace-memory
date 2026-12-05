@@ -10,6 +10,7 @@ import {
   readCatalogSignature,
   readPrunedIds,
   renderUpdateNotice,
+  takeFollowNotice,
 } from "./memoryMdCore.js";
 import { registerAllMemoryTools } from "./tools.js";
 
@@ -32,6 +33,8 @@ export default function memoryMdExtension(pi: ExtensionAPI) {
     if (!settings.enabled) return false;
 
     const memoryDir = getMemoryDir(settings, ctx.cwd);
+    const followed = takeFollowNotice();
+    if (followed && options.showNotification) ctx.ui.notify(followed, "info");
 
     if (!fs.existsSync(memoryDir)) {
       if (options.showNotification) {

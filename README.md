@@ -18,16 +18,27 @@ Project-scoped Markdown memory for the Pi coding agent — durable state, report
  │   memory_write ─── create | overwrite (+diff) | merge via supersedes
  │   memory_delete ── remove one record + reconcile metadata
  │
- └─ storage — per Git workspace (slug = git-root basename), local-only
+ └─ storage — per Git workspace (slug = git-root basename, `-2`, `-3`… when taken), local-only
      ~/.pi/memory-md/projects/<slug>/
      ├── records/         state.*.md  event.*.md   ← source of truth
+     ├── .origin.json     the folder this memory belongs to
      ├── .catalog.json    slim rebuildable index    (derived)
      └── .concepts.json   concepts + alias map      (derived)
 ```
 
 - `state` = still-current facts; `event` = append-only reports. Writes are identity-addressed: `memory_write(path="events/foo.md", kind="event")` stores `records/event.foo.md` (legacy `state/`/`events/` paths remain readable).
 - Cross-session updates: when another session (or any external write) changes project memory, the next turn appends a compact `+ ~ −` notice listing changed ids (message-append mode). Append-only, so the system prompt and cached prefix stay byte-identical.
-- No init tool, no git layer: the first `memory_write` creates `records/` and the written record only; reads never create a project directory. A linked git worktree uses its main checkout's slug, so every worktree of a repo shares one memory (submodules keep their own). Renaming a project folder means moving `projects/<slug>/` by hand.
+- No init tool, no git layer: the first `memory_write` creates `records/` and the written record only; reads never create a project directory. A linked git worktree uses its main checkout's slug, so every worktree of a repo shares one memory (submodules keep their own). Renaming or moving a project folder needs no manual step; see below.
+
+### Which folder owns which memory
+
+Each project directory records the workspace root it belongs to: its path, and the folder's fingerprint (inode and creation time). When a session opens, the directory is chosen like this:
+
+1. **Recorded for this folder** (same path, or the same folder reached by a symlink or other letter case): used as is.
+2. **Recorded for a folder that is gone, with this folder's fingerprint**: the folder was renamed or moved on the same disk. The memory directory is renamed to the new slug when that name is free, its record is updated, and the session start says so once. Never when more than one directory qualifies, and never on a filesystem that reports no creation time.
+3. **Otherwise by name**: the first of `<slug>`, `<slug>-2`, `<slug>-3`… that is missing or whose recorded folder is gone. A bare `<slug>` with no record (written before this existed) is taken and recorded; a numbered one with no record is skipped.
+
+So two live folders with one name no longer share memory, and a folder that is deleted and cloned again picks its memory back up by name. Limits: a copy (`cp -R`, a second clone) is a different folder and starts empty; a session left running in a folder that was renamed away keeps its memory until the renamed folder is opened, and after that sees none and cannot write; after `mv app app-old; mkdir app` the memory stays with the path `app`; a folder on an unmounted disk counts as gone. A memory directory shared by two live folders before this existed goes to whichever opens first; delete its `.origin.json` and open the right folder first to hand it back. To hand memory over by hand, move `projects/<slug>/` to the new slug as before: a directory with no record is taken by name.
 
 ## Install
 
