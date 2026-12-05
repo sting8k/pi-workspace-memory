@@ -100,7 +100,6 @@ export function loadSettings(): MemoryMdSettings {
     injection: "message-append",
     systemPrompt: {
       maxTokens: 10000,
-      includeProjects: ["current"],
     },
   };
 
@@ -305,47 +304,6 @@ function resolveConcept(dictionary: ConceptDictionary, concept: string): { canon
   return { canonical: normalized };
 }
 
-function resolveKnownConcept(dictionary: ConceptDictionary, concept: string): string | null {
-  const normalized = normalizeConceptLabel(concept);
-  if (!normalized) return null;
-  if (dictionary.aliases[normalized]) return dictionary.aliases[normalized];
-  if (normalized.endsWith("s")) {
-    const singular = normalized.slice(0, -1);
-    const resolved = dictionary.aliases[singular] ?? (dictionary.concepts.includes(singular) ? singular : null);
-    if (resolved) return resolved;
-  }
-  return dictionary.concepts.includes(normalized) ? normalized : null;
-}
-
-function tokenizeConceptQuery(query: string): string[] {
-  return query
-    .trim()
-    .split(/\s+/)
-    .map((token) => token.trim())
-    .filter(Boolean);
-}
-
-function normalizeKnownConceptSequence(dictionary: ConceptDictionary, query: string): string[] | null {
-  const tokens = tokenizeConceptQuery(query);
-  if (tokens.length === 0) return null;
-  const concepts: string[] = [];
-  for (let index = 0; index < tokens.length; ) {
-    let matched: { concept: string; length: number } | null = null;
-    for (let length = Math.min(6, tokens.length - index); length > 0; length--) {
-      const candidate = tokens.slice(index, index + length).join(" ");
-      const concept = resolveKnownConcept(dictionary, candidate);
-      if (concept) {
-        matched = { concept, length };
-        break;
-      }
-    }
-    if (!matched) return null;
-    concepts.push(matched.concept);
-    index += matched.length;
-  }
-  return concepts;
-}
-
 function conceptHygieneBlockWarning(concept: string, normalized: string): string | null {
   if (/^(?=.*[a-f])[0-9a-f]{7,40}$/.test(normalized)) {
     return `Concept "${concept}" looks like a hash; move it into facts instead of concepts.`;
@@ -401,22 +359,6 @@ export function normalizeMemoryConcepts(
   return { concepts: audit.canonical, audit };
 }
 
-export function normalizeConceptSearchQuery(memoryDir: string, query: string): string {
-  const dictionary = getConceptDictionary(memoryDir);
-  if (query.includes(",")) {
-    const parts = query.split(",").map((part) => part.trim());
-    const normalized = parts
-      .map((part) => resolveKnownConcept(dictionary, part) ?? normalizeConceptLabel(part))
-      .filter(Boolean);
-    return uniqueSorted(normalized).join(" ");
-  }
-
-  const whole = resolveKnownConcept(dictionary, query);
-  if (whole) return whole;
-  const sequence = normalizeKnownConceptSequence(dictionary, query);
-  return sequence ? uniqueSorted(sequence).join(" ") : normalizeConceptLabel(query);
-}
-
 export function addConceptAlias(memoryDir: string, alias: string, canonical: string): ConceptAliasResult {
   const normalizedAlias = normalizeConceptLabel(alias);
   const normalizedCanonical = normalizeConceptLabel(canonical);
@@ -449,16 +391,6 @@ export function addConceptAlias(memoryDir: string, alias: string, canonical: str
   return { ok: true, alias: normalizedAlias, canonical: resolvedCanonical, converted };
 }
 
-export function expandConceptSearchFamilies(memoryDir: string, canonicalTerms: string[]): string[][] {
-  const dictionary = getConceptDictionary(memoryDir);
-  return canonicalTerms.map((term) => {
-    const family = new Set<string>([term]);
-    for (const [alias, target] of Object.entries(dictionary.aliases)) {
-      if (target === term) family.add(alias);
-    }
-    return [...family];
-  });
-}
 function isMemoryFactValue(value: unknown): value is MemoryFactValue {
   if (value === null) return true;
   if (["string", "number", "boolean"].includes(typeof value)) return true;
@@ -616,18 +548,6 @@ function pushListSection(lines: string[], title: string, values?: string[]): voi
   lines.push("", `## ${title}`, ...values.map((value) => `- ${value}`));
 }
 
-function pushMapSection(lines: string[], title: string, values: Record<string, unknown>, separator: string): void {
-  const entries = Object.entries(values);
-  if (entries.length === 0) return;
-  lines.push(
-    "",
-    `## ${title}`,
-    ...entries.map(
-      ([key, value]) => `- ${key} ${separator} ${typeof value === "string" ? value : JSON.stringify(value)}`,
-    ),
-  );
-}
-
 export function formatMemoryRead(memory: MemoryFile, view: MemoryReadView = "full"): string {
   const {
     id,
@@ -638,7 +558,6 @@ export function formatMemoryRead(memory: MemoryFile, view: MemoryReadView = "ful
     concepts = [],
     claims = [],
   } = memory.frontmatter;
-  const semantic = parseMemoryFacts(memory.content);
   const lines = [
     `# ${description}`,
     "",
@@ -649,17 +568,18 @@ export function formatMemoryRead(memory: MemoryFile, view: MemoryReadView = "ful
       : []),
     `Tags: ${tags.join(", ") || "none"}`,
   ];
-  if (view === "full") return [...lines, "", memory.content].join("\n");
-
-  if (summary) lines.push("", "## Summary", summary);
+  // summary: enough to decide whether this is the record you want.
+  if (view === "summary") {
+    if (summary) lines.push("", "## Summary", summary);
+    pushListSection(lines, "Concepts", concepts);
+    return `${lines.join("\n")}\n`;
+  }
+  // full: everything stored. Concepts and claims live in frontmatter, so they go ahead of the body;
+  // the body already opens with the summary unless it was written as raw content.
+  if (summary && !memory.content.startsWith(`# ${summary}`)) lines.push("", "## Summary", summary);
   pushListSection(lines, "Concepts", concepts);
-
-  if (view === "summary") return `${lines.join("\n")}\n`;
-
   pushListSection(lines, "Claims", claims);
-  pushMapSection(lines, "Facts", semantic.facts, "=");
-  pushMapSection(lines, "Relations", semantic.relations, "->");
-  return `${lines.join("\n")}\n`;
+  return [...lines, "", memory.content].join("\n");
 }
 function recordInfoFromFilePath(filePath: string): { id: string; kind: MemoryKind } | null {
   const parts = path.normalize(filePath).split(path.sep);
@@ -712,10 +632,6 @@ function validateFrontmatter(data: ParsedFrontmatter): { valid: boolean; error?:
 
   if (frontmatter.sensitive !== undefined && typeof frontmatter.sensitive !== "boolean") {
     return { valid: false, error: "'sensitive' must be a boolean if provided" };
-  }
-
-  if (frontmatter.limit !== undefined && (typeof frontmatter.limit !== "number" || frontmatter.limit <= 0)) {
-    return { valid: false, error: "'limit' must be a positive number" };
   }
 
   for (const field of ["tags", "concepts", "claims"] as const) {
@@ -1380,62 +1296,6 @@ export function isDatedMemoryId(id: string): boolean {
   );
 }
 
-/** Version-ish iteration suffixes: -v2, -v3, -final, -new, -latest, -done, or a date suffix. */
-function isIdFamilySuffix(suffix: string): boolean {
-  return (
-    /^-(?:v\d+|final|new|latest|done)(?:$|[-.])/.test(suffix) ||
-    /^-\d{4}-?(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:$|[-.])/.test(suffix)
-  );
-}
-
-/**
- * Deterministic ID-family auto-route: newId = oldId + version-ish suffix, same kind, and the
- * old record is not superseded. The longest matching prefix wins so the most specific family
- * member is overwritten. Returns the record to route to, or null.
- */
-export function findIdFamilyRoute(memoryDir: string, newId: string): { id: string; filePath: string } | null {
-  const entries = filterSupersededEntries(memoryDir, getMemoryCatalog(memoryDir));
-  let best: MemoryCatalogEntry | null = null;
-  for (const entry of entries) {
-    if (entry.kind !== "state") continue;
-    if (!newId.startsWith(`${entry.id}-`)) continue;
-    if (!isIdFamilySuffix(newId.slice(entry.id.length))) continue;
-    if (!best || entry.id.length > best.id.length) best = entry;
-  }
-  if (!best) return null;
-  return { id: best.id, filePath: path.join(memoryDir, best.path) };
-}
-
-/**
- * Concept-containment duplicate: same kind, both concept sets non-empty, and one set is a
- * subset of the other. Returns the single best candidate (largest shared overlap, then newest)
- * or null. Used to REJECT the write with a hint, never to auto-route.
- */
-export function findConceptContainmentDuplicate(
-  memoryDir: string,
-  kind: MemoryKind,
-  newConcepts: string[],
-): { id: string; path: string; concepts: string[] } | null {
-  const normalized = uniqueSorted(newConcepts.map((concept) => normalizeConceptLabel(concept)).filter(Boolean));
-  if (normalized.length === 0) return null;
-  const entries = filterSupersededEntries(memoryDir, getMemoryCatalog(memoryDir));
-  let best: { entry: MemoryCatalogEntry; overlap: number } | null = null;
-  for (const entry of entries) {
-    if (entry.kind !== kind) continue;
-    const old = uniqueSorted(entry.concepts.map((concept) => normalizeConceptLabel(concept)).filter(Boolean));
-    if (old.length === 0) continue;
-    const isSubset = normalized.every((concept) => old.includes(concept));
-    const isSuperset = old.every((concept) => normalized.includes(concept));
-    if (!isSubset && !isSuperset) continue;
-    const overlap = normalized.filter((concept) => old.includes(concept)).length;
-    if (!best || overlap > best.overlap || (overlap === best.overlap && entry.mtimeMs > best.entry.mtimeMs)) {
-      best = { entry, overlap };
-    }
-  }
-  if (!best) return null;
-  return { id: best.entry.id, path: best.entry.path, concepts: best.entry.concepts };
-}
-
 const SIMILARITY_STOPWORDS = new Set(["final", "new", "latest", "done", "current", "status", "state"]);
 const SIMILARITY_COMMON_TOKEN_SHARE = 0.5;
 const SIMILARITY_COMMON_MIN_RECORDS = 8;
@@ -1454,8 +1314,8 @@ function similarityTokens(text: string): Set<string> {
 }
 
 /**
- * Similar-state candidates for a state create, without relying on concepts: same ID-token
- * containment idea as concept containment. The distinctive tokens of one ID must all appear in the
+ * Similar-state candidates for a state create, without relying on concepts: the distinctive
+ * tokens of one ID must all appear in the
  * other's (`arena` vs `arena-meta`). The project name and tokens that most states already share
  * are ignored, since they say nothing about topic. Best first: more shared tokens, then ID order.
  * Read-only; callers reject with a hint. Description text was tried as a second signal and only
@@ -1490,48 +1350,6 @@ export function rankSimilarStates(
 export function findSimilarStates(memoryDir: string, newId: string): MemoryCatalogEntry[] {
   const entries = filterSupersededEntries(memoryDir, getMemoryCatalog(memoryDir));
   return rankSimilarStates(entries, path.basename(memoryDir), newId);
-}
-
-/**
- * Cluster discovery: group state records by (kind, canonical concept) and report clusters of at
- * least minSize records as merge candidates for memory_write + supersedes. Read-only;
- * superseded records are already being phased out so they are excluded. Events are append-only
- * history, never merge candidates, so they are skipped.
- */
-export interface CompactClusterReport {
-  kind: MemoryKind;
-  concept: string;
-  ids: string[];
-}
-
-export function findCompactClusters(memoryDir: string, minSize = 4): CompactClusterReport[] {
-  const entries = filterSupersededEntries(memoryDir, getMemoryCatalog(memoryDir));
-  const byConcept = new Map<string, Map<MemoryKind, string[]>>();
-  for (const entry of entries) {
-    if (entry.kind !== "state") continue;
-    for (const concept of entry.concepts) {
-      const normalized = normalizeConceptLabel(concept);
-      if (!normalized) continue;
-      let kinds = byConcept.get(normalized);
-      if (!kinds) {
-        kinds = new Map();
-        byConcept.set(normalized, kinds);
-      }
-      const ids = kinds.get(entry.kind) ?? [];
-      ids.push(entry.id);
-      kinds.set(entry.kind, ids);
-    }
-  }
-  const clusters: CompactClusterReport[] = [];
-  for (const [concept, kinds] of byConcept) {
-    for (const [kind, ids] of kinds) {
-      if (ids.length < minSize) continue;
-      clusters.push({ kind, concept, ids: uniqueSorted(ids) });
-    }
-  }
-  return clusters.sort(
-    (a, b) => b.ids.length - a.ids.length || a.concept.localeCompare(b.concept) || a.kind.localeCompare(b.kind),
-  );
 }
 
 function memoryFromCatalogEntry(memoryDir: string, entry: MemoryCatalogEntry) {

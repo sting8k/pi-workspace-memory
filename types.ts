@@ -5,7 +5,7 @@ import type { FrontmatterData } from "./frontmatter.js";
  */
 
 export type MemoryKind = "state" | "event";
-export type MemoryReadView = "full" | "summary" | "knowledge";
+export type MemoryReadView = "full" | "summary";
 /** How a state ends: standing = true until someone changes it; working = true while the work is in flight. */
 export type MemoryLifespan = "standing" | "working";
 
@@ -59,7 +59,6 @@ export interface MemoryFrontmatter {
   sensitive?: boolean;
   /** States only. Absent on records written before lifespans existed: those never settle or expire. */
   lifespan?: MemoryLifespan;
-  limit?: number;
   tags?: string[];
   created?: string;
   updated?: string;
@@ -82,7 +81,6 @@ export interface MemoryMdSettings {
   pruneAfterDays?: number;
   systemPrompt?: {
     maxTokens?: number;
-    includeProjects?: string[];
   };
 }
 

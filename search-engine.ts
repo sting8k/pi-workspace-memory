@@ -17,8 +17,6 @@ export interface SearchHit {
   matchedIn: MatchedField[];
 }
 
-export type SearchField = "content" | "tags" | "description" | "summary" | "concepts" | "claims" | "id" | "all";
-
 const MAX_SEARCH_RESULTS = 10;
 const MAX_SNIPPET_CHARS = 500;
 const SEARCH_CONTEXT_LINES = 1;
@@ -176,39 +174,20 @@ const lineSnippet = (text: string, regex: RegExp, contextLines = SEARCH_CONTEXT_
   return truncateSnippet(parts.join("\n"));
 };
 
-function buildSearchText(memory: MemoryFile, field: SearchField): string {
-  switch (field) {
-    case "content":
-      return memory.content;
-    case "tags":
-      return memory.frontmatter.tags?.join(" ") ?? "";
-    case "description":
-      return memory.frontmatter.description;
-    case "summary":
-      return memory.frontmatter.summary ?? "";
-    case "concepts":
-      return memory.frontmatter.concepts?.join("\n") ?? "";
-    case "claims":
-      return memory.frontmatter.claims?.join("\n") ?? "";
-    case "id":
-      return memory.frontmatter.id ?? "";
-    case "all":
-      return [
-        memory.frontmatter.id ?? "",
-        memory.frontmatter.kind ?? "",
-        memory.frontmatter.description,
-        memory.frontmatter.summary ?? "",
-        memory.frontmatter.concepts?.join("\n") ?? "",
-        memory.frontmatter.claims?.join("\n") ?? "",
-        memory.frontmatter.tags?.join(" ") ?? "",
-        memory.content,
-      ].join("\n");
-  }
+function buildSearchText(memory: MemoryFile): string {
+  return [
+    memory.frontmatter.id ?? "",
+    memory.frontmatter.kind ?? "",
+    memory.frontmatter.description,
+    memory.frontmatter.summary ?? "",
+    memory.frontmatter.concepts?.join("\n") ?? "",
+    memory.frontmatter.claims?.join("\n") ?? "",
+    memory.frontmatter.tags?.join(" ") ?? "",
+    memory.content,
+  ].join("\n");
 }
 
-function detectMatchedFields(memory: MemoryFile, regex: RegExp, searchIn: SearchField): MatchedField[] {
-  if (searchIn !== "all") return regex.test(buildSearchText(memory, searchIn)) ? [searchIn] : [];
-
+function detectMatchedFields(memory: MemoryFile, regex: RegExp): MatchedField[] {
   const fields: MatchedField[] = [];
   if (regex.test(memory.content)) fields.push("content");
   if (memory.frontmatter.tags?.some((t) => regex.test(t))) fields.push("tags");
@@ -221,34 +200,16 @@ function detectMatchedFields(memory: MemoryFile, regex: RegExp, searchIn: Search
   return fields;
 }
 
-function buildSnippet(memory: MemoryFile, searchIn: SearchField, regex: RegExp): string {
-  const tags = memory.frontmatter.tags?.join(", ") ?? "";
-  const tagSnippet = () => truncateSnippet(`Tags: ${tags}`);
-  const descriptionSnippet = () => truncateSnippet(memory.frontmatter.description);
-  const summarySnippet = () => truncateSnippet(memory.frontmatter.summary ?? "");
-  const conceptsSnippet = () => truncateSnippet(`Concepts: ${memory.frontmatter.concepts?.join(", ") ?? ""}`);
-  const claimsSnippet = () => truncateSnippet((memory.frontmatter.claims ?? []).join("\n"));
-
-  if (searchIn === "tags") return tagSnippet();
-  if (searchIn === "description") return descriptionSnippet();
-  if (searchIn === "summary") return summarySnippet();
-  if (searchIn === "concepts") return conceptsSnippet();
-  if (searchIn === "claims") return claimsSnippet();
-  if (searchIn === "id") return truncateSnippet(`ID: ${memory.frontmatter.id ?? "none"}`);
-  if (searchIn === "all") {
-    if (memory.frontmatter.summary && regex.test(memory.frontmatter.summary)) return summarySnippet();
-    if (memory.frontmatter.concepts?.some((concept) => regex.test(concept))) return conceptsSnippet();
-    if (memory.frontmatter.claims?.some((claim) => regex.test(claim))) return claimsSnippet();
-    if (memory.frontmatter.tags?.some((tag) => regex.test(tag))) return tagSnippet();
-    if (regex.test(memory.frontmatter.description)) return descriptionSnippet();
-    if (regex.test(memory.content)) return lineSnippet(memory.content, regex);
-    if (memory.frontmatter.id && regex.test(memory.frontmatter.id)) {
-      return truncateSnippet(`ID: ${memory.frontmatter.id}`);
-    }
-    if (memory.frontmatter.kind && regex.test(memory.frontmatter.kind)) {
-      return truncateSnippet(`Kind: ${memory.frontmatter.kind}`);
-    }
-  }
+function buildSnippet(memory: MemoryFile, regex: RegExp): string {
+  const { summary, concepts, claims, tags, description, id, kind } = memory.frontmatter;
+  if (summary && regex.test(summary)) return truncateSnippet(summary);
+  if (concepts?.some((concept) => regex.test(concept))) return truncateSnippet(`Concepts: ${concepts.join(", ")}`);
+  if (claims?.some((claim) => regex.test(claim))) return truncateSnippet(claims.join("\n"));
+  if (tags?.some((tag) => regex.test(tag))) return truncateSnippet(`Tags: ${tags.join(", ")}`);
+  if (regex.test(description)) return truncateSnippet(description);
+  if (regex.test(memory.content)) return lineSnippet(memory.content, regex);
+  if (id && regex.test(id)) return truncateSnippet(`ID: ${id}`);
+  if (kind && regex.test(kind)) return truncateSnippet(`Kind: ${kind}`);
   return lineSnippet(memory.content, regex);
 }
 
@@ -257,10 +218,7 @@ function buildSnippet(memory: MemoryFile, searchIn: SearchField, regex: RegExp):
 export interface SearchInput {
   files: Map<string, MemoryFile>;
   query: string;
-  searchIn: SearchField;
   kind?: "state" | "event";
-  /** Optional OR-groups for exact concept matching: a record matches when it stores any term of each family. */
-  conceptAliasFamilies?: string[][];
 }
 
 /** Recency key for ranking: frontmatter.updated parsed to ms, 0 when absent/unparseable. */
@@ -272,7 +230,7 @@ function recordRecency(memory: MemoryFile): number {
 }
 
 export function searchMemoryFiles(input: SearchInput): SearchHit[] {
-  const { files, query, searchIn, kind } = input;
+  const { files, query, kind } = input;
   const rawQuery = query.trim();
   if (!rawQuery) return [];
 
@@ -284,15 +242,15 @@ export function searchMemoryFiles(input: SearchInput): SearchHit[] {
     const hits: Array<{ hit: SearchHit; ts: number }> = [];
 
     for (const [relPath, memory] of entries) {
-      const text = buildSearchText(memory, searchIn);
+      const text = buildSearchText(memory);
       if (!regex.test(text)) continue;
 
       hits.push({
         hit: {
           path: relPath,
-          snippet: buildSnippet(memory, searchIn, regex),
+          snippet: buildSnippet(memory, regex),
           matchCount: 1,
-          matchedIn: detectMatchedFields(memory, regex, searchIn),
+          matchedIn: detectMatchedFields(memory, regex),
         },
         ts: recordRecency(memory),
       });
@@ -304,33 +262,6 @@ export function searchMemoryFiles(input: SearchInput): SearchHit[] {
     return hits.slice(0, MAX_SEARCH_RESULTS).map((h) => h.hit);
   }
 
-  const exactConceptTerms = rawQuery.split(/\s+/).filter((term) => /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(term));
-  if (
-    searchIn === "concepts" &&
-    exactConceptTerms.length > 0 &&
-    exactConceptTerms.length === rawQuery.split(/\s+/).length
-  ) {
-    const hits: Array<SearchHit & { recency?: number }> = [];
-    const families = input.conceptAliasFamilies;
-    const matchesExact = families
-      ? (concepts: string[]) => families.every((family) => family.some((term) => concepts.includes(term)))
-      : (concepts: string[]) => exactConceptTerms.every((term) => concepts.includes(term));
-    for (const [relPath, memory] of entries) {
-      const concepts = memory.frontmatter.concepts ?? [];
-      if (!matchesExact(concepts)) continue;
-      hits.push({
-        path: relPath,
-        snippet: buildSnippet(memory, searchIn, snippetRegex(exactConceptTerms)),
-        matchCount: exactConceptTerms.length,
-        matchedIn: ["concepts"],
-        recency: recordRecency(memory),
-      });
-    }
-    // All exact-concept hits tie at matchCount = term count; recency decides.
-    hits.sort((a, b) => (b.recency ?? 0) - (a.recency ?? 0));
-    return hits.slice(0, MAX_SEARCH_RESULTS);
-  }
-
   // Natural language mode: OR match, sorted by matchCount desc
   const terms = filterStopwords(rawQuery.split(/\s+/));
   const termRegexes = literalTermRegexes(terms);
@@ -338,16 +269,16 @@ export function searchMemoryFiles(input: SearchInput): SearchHit[] {
 
   const hits: Array<{ hit: SearchHit; mc: number; ts: number }> = [];
   for (const [relPath, memory] of entries) {
-    const text = buildSearchText(memory, searchIn);
+    const text = buildSearchText(memory);
     const mc = countMatches(text, termRegexes);
     if (mc === 0) continue;
 
     hits.push({
       hit: {
         path: relPath,
-        snippet: buildSnippet(memory, searchIn, snipRe),
+        snippet: buildSnippet(memory, snipRe),
         matchCount: mc,
-        matchedIn: detectMatchedFields(memory, snipRe, searchIn),
+        matchedIn: detectMatchedFields(memory, snipRe),
       },
       mc,
       ts: recordRecency(memory),

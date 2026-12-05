@@ -21,7 +21,6 @@ import {
   MEMORY_FACTS_START,
   memoryFileFromCatalogEntry,
   normalizeConceptLabel,
-  normalizeConceptSearchQuery,
   normalizeMemoryConcepts,
   parseMemoryFacts,
   readMemoryFile,
@@ -456,13 +455,7 @@ test("concept dictionary normalizes aliases and registers safe new concepts", ()
       "metadata-cash",
       "semantic-projection",
     ]);
-    assert.equal(normalizeConceptSearchQuery(memoryDir, "id based record"), "identity-addressed-record");
     assert.equal(normalizeConceptLabel("Café Memory"), "cafe-memory");
-    assert.equal(
-      normalizeConceptSearchQuery(memoryDir, "id based record knowledge view"),
-      "identity-addressed-record semantic-projection",
-    );
-    assert.equal(normalizeConceptSearchQuery(memoryDir, "free form query"), "free-form-query");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -520,41 +513,9 @@ test("memory tools normalize concepts transparently", async () => {
 
     const searchResult = await tools
       .get("memory_search")
-      .execute("search-1", { query: "id based record", searchIn: "concepts" }, signal, () => {}, { cwd: workspace });
-    assert.equal(searchResult.details.query, "identity-addressed-record");
+      .execute("search-1", { query: "identity-addressed-record" }, signal, () => {}, { cwd: workspace });
     assert.equal(searchResult.details.count, 1);
     assert.equal(searchResult.details.results[0].path, path.join("records", "event.concept-tool.md"));
-
-    await tools.get("memory_write").execute(
-      "write-2",
-      {
-        path: "events/concept-distractor.md",
-        kind: "event",
-        description: "Concept distractor test",
-        summary: "This record has only one of the searched concepts",
-        concepts: ["ID based record"],
-        claims: ["Exact concept search should not return this record for two-concept queries"],
-      },
-      signal,
-      () => {},
-      { cwd: workspace },
-    );
-    const multiConceptSearch = await tools
-      .get("memory_search")
-      .execute("search-2", { query: "id based record Knowledge View", searchIn: "concepts" }, signal, () => {}, {
-        cwd: workspace,
-      });
-    assert.equal(multiConceptSearch.details.query, "identity-addressed-record semantic-projection");
-    assert.equal(multiConceptSearch.details.count, 1);
-    assert.equal(multiConceptSearch.details.results[0].path, path.join("records", "event.concept-tool.md"));
-
-    const unknownConceptSearch = await tools
-      .get("memory_search")
-      .execute("search-3", { query: "unknown cleanup live orphan token", searchIn: "concepts" }, signal, () => {}, {
-        cwd: workspace,
-      });
-    assert.equal(unknownConceptSearch.details.query, "unknown-cleanup-live-orphan-token");
-    assert.equal(unknownConceptSearch.details.count, 0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -634,7 +595,7 @@ test("structured memory facts normalize nested objects and keys", () => {
   assert.equal(semantic.relations["relation.evidence_link"], "@event.memory-v3");
 });
 
-test("structured memory records support compact semantic read and search", () => {
+test("structured memory records read back in full and are searchable", () => {
   const { root, workspace, settings } = fixture();
   try {
     const memoryDir = getMemoryDir(settings, workspace);
@@ -646,7 +607,7 @@ test("structured memory records support compact semantic read and search", () =>
       claims: ["Structured records avoid loading prose when facts are enough"],
       facts: { "benchmark.v3.write_ms": 0.269, "benchmark.sizes": [50, 1000, 10000] },
       relations: { implementation: "@event.memory-v3" },
-      notes: "Evidence prose stays optional and should not appear in knowledge view.",
+      notes: "Evidence prose stays optional.",
     });
 
     assert.deepEqual(validateMemoryContent(content), { valid: true });
@@ -676,10 +637,13 @@ test("structured memory records support compact semantic read and search", () =>
     assert.doesNotMatch(content, /^## Concepts$/m);
     assert.doesNotMatch(content, /^## Claims$/m);
 
-    const knowledge = formatMemoryRead(memory, "knowledge");
-    assert.match(knowledge, /## Facts/);
-    assert.match(knowledge, /benchmark\.v3\.write_ms = 0\.269/);
-    assert.doesNotMatch(knowledge, /Evidence prose/);
+    // full prints everything stored: claims and concepts from frontmatter, then the body as written.
+    const full = formatMemoryRead(memory);
+    assert.match(full, /## Claims\n- Structured records avoid loading prose when facts are enough/);
+    assert.match(full, /## Concepts\n- identity-addressed-record/);
+    assert.match(full, /benchmark\.v3\.write_ms = 0\.269/);
+    assert.match(full, /Evidence prose/);
+    assert.doesNotMatch(full, /^## Summary$/m);
 
     const summary = formatMemoryRead(memory, "summary");
     assert.match(summary, /## Concepts/);
@@ -687,17 +651,16 @@ test("structured memory records support compact semantic read and search", () =>
 
     const hits = searchMemoryFiles({
       files: new Map([[catalogEntry.path, memoryFileFromCatalogEntry(memoryDir, catalogEntry)]]),
-      query: normalizeConceptSearchQuery(memoryDir, "semantic projection"),
-      searchIn: "concepts",
+      query: "semantic-projection",
     });
     assert.equal(hits[0].path, path.join("records", "event.structured-benchmark.md"));
-    assert.deepEqual(hits[0].matchedIn, ["concepts"]);
+    assert.ok(hits[0].matchedIn.includes("concepts"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("memory_search returns stable IDs and knowledge-read next steps", async () => {
+test("memory_search returns stable IDs and a read call for each hit", async () => {
   const { root, workspace, settings } = fixture();
   try {
     const memoryDir = getMemoryDir(settings, workspace);
@@ -713,14 +676,14 @@ test("memory_search returns stable IDs and knowledge-read next steps", async () 
     registerMemorySearch(pi, settings);
     const result = await tools
       .get("memory_search")
-      .execute("search-next", { query: "compact knowledge", searchIn: "all" }, new AbortController().signal, () => {}, {
+      .execute("search-next", { query: "compact knowledge" }, new AbortController().signal, () => {}, {
         cwd: workspace,
       });
 
     assert.equal(result.details.results[0].id, "event.search-next");
-    assert.equal(result.details.results[0].next, 'memory_read({ path: "@event.search-next", view: "knowledge" })');
+    assert.equal(result.details.results[0].next, 'memory_read({ path: "@event.search-next" })');
     assert.match(result.content[0].text, /records\/event\.search-next\.md \(@event\.search-next\)/);
-    assert.match(result.content[0].text, /Next: memory_read\(\{ path: "@event\.search-next", view: "knowledge" \}\)/);
+    assert.match(result.content[0].text, /Next: memory_read\(\{ path: "@event\.search-next" \}\)/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -759,7 +722,6 @@ test("search treats metric queries literally while preserving explicit regex", (
   const metrics = searchMemoryFiles({
     files,
     query: "98.517 latest-10 catalog_lookup_ms_10000",
-    searchIn: "all",
     kind: "event",
   });
   assert.equal(metrics[0].path, "records/event.benchmark.md");
@@ -769,7 +731,7 @@ test("search treats metric queries literally while preserving explicit regex", (
     false,
   );
 
-  const regex = searchMemoryFiles({ files, query: "fail.*build", searchIn: "content" });
+  const regex = searchMemoryFiles({ files, query: "fail.*build" });
   assert.deepEqual(
     regex.map((hit) => hit.path),
     ["records/event.benchmark.md"],
@@ -1101,7 +1063,6 @@ test("concept aliases are added, converted, and rejected", async () => {
     assert.equal(created.alias, "id-based-record");
     assert.equal(created.canonical, "identity-addressed-record");
     assert.equal(created.converted, false);
-    assert.equal(normalizeConceptSearchQuery(memoryDir, "id based record"), "identity-addressed-record");
 
     // standalone concept -> alias conversion
     const converted = addConceptAlias(memoryDir, "metadata-cash", "metadata-cache");
@@ -1110,7 +1071,6 @@ test("concept aliases are added, converted, and rejected", async () => {
     const dictionary = getConceptDictionary(memoryDir);
     assert.equal(dictionary.concepts.includes("metadata-cash"), false);
     assert.equal(dictionary.aliases["metadata-cash"], "metadata-cache");
-    assert.equal(normalizeConceptSearchQuery(memoryDir, "metadata cash"), "metadata-cache");
 
     // canonical must exist in the dictionary
     const missing = addConceptAlias(memoryDir, "whatever", "does-not-exist");
@@ -1227,90 +1187,6 @@ test("memory_write sensitive flag follows caller and recomputes from new content
       claims: ["Stays sensitive"],
     });
     assert.equal(kept.details.frontmatter.sensitive, true);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("memory_search finds records stored under a concept later converted to an alias", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const memoryDir = getMemoryDir(settings, workspace);
-    fs.mkdirSync(memoryDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(memoryDir, ".concepts.json"),
-      `${JSON.stringify(
-        {
-          version: 1,
-          concepts: ["metadata-cache", "metadata-cash"],
-          aliases: {},
-        },
-        null,
-        2,
-      )}\n`,
-    );
-
-    const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
-    registerMemorySearch(pi, settings);
-    const signal = new AbortController().signal;
-
-    // record written while "metadata-cash" was still a standalone concept
-    await tools.get("memory_write").execute(
-      "write-1",
-      {
-        path: "events/pre-alias.md",
-        kind: "event",
-        description: "Pre alias record",
-        summary: "Stored under metadata-cash before conversion",
-        concepts: ["metadata-cash"],
-        claims: ["Concept later converted to an alias"],
-      },
-      signal,
-      () => {},
-      { cwd: workspace },
-    );
-    // record written under the canonical
-    await tools.get("memory_write").execute(
-      "write-2",
-      {
-        path: "events/post-alias.md",
-        kind: "event",
-        description: "Canonical record",
-        summary: "Stored under metadata-cache",
-        concepts: ["metadata-cache"],
-        claims: ["Canonical concept"],
-      },
-      signal,
-      () => {},
-      { cwd: workspace },
-    );
-
-    // convert the standalone concept into an alias
-    const alias = addConceptAlias(getMemoryDir(settings, workspace), "metadata-cash", "metadata-cache");
-    assert.equal(alias.ok, true);
-
-    // query by the alias name
-    const byAlias = await tools
-      .get("memory_search")
-      .execute("search-1", { query: "metadata cash", searchIn: "concepts" }, signal, () => {}, { cwd: workspace });
-    assert.equal(byAlias.details.query, "metadata-cache");
-    assert.equal(byAlias.details.count, 2);
-    assert.deepEqual(
-      byAlias.details.results.map((r) => r.path),
-      [path.join("records", "event.post-alias.md"), path.join("records", "event.pre-alias.md")],
-    );
-
-    // query by the canonical name
-    const byCanonical = await tools
-      .get("memory_search")
-      .execute("search-2", { query: "metadata-cache", searchIn: "concepts" }, signal, () => {}, { cwd: workspace });
-    assert.equal(byCanonical.details.query, "metadata-cache");
-    assert.equal(byCanonical.details.count, 2);
-    assert.deepEqual(
-      byCanonical.details.results.map((r) => r.path),
-      [path.join("records", "event.post-alias.md"), path.join("records", "event.pre-alias.md")],
-    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1513,134 +1389,6 @@ test("supersedes hides old records, survives rebuild, and resurrects on delete",
   }
 });
 
-test("pre-write dedup: ID-family auto-route and concept-containment reject for state", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
-    const signal = toolSignal();
-    const cwd = { cwd: workspace };
-    const memoryDir = getMemoryDir(settings, workspace);
-
-    await tools
-      .get("memory_write")
-      .execute(
-        "w1",
-        { path: "state/base.md", kind: "state", description: "Base config", concepts: ["alpha"], claims: ["base"] },
-        signal,
-        () => {},
-        cwd,
-      );
-
-    // ID-family: state.base-v2 routes to overwrite @state.base
-    const routed = await tools
-      .get("memory_write")
-      .execute(
-        "w2",
-        { path: "state/base-v2.md", kind: "state", description: "Base config v2", concepts: ["alpha"], claims: ["v2"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    assert.match(routed.content[0].text, /routed to overwrite/);
-    assert.match(routed.content[0].text, /@state\.base/);
-    assert.match(routed.content[0].text, /ID-family match/);
-    assert.equal(routed.details.operation, "overwrite");
-    assert.equal(routed.details.frontmatter.id, "state.base");
-    const baseFamily = getMemoryCatalog(memoryDir).filter((entry) => entry.id.startsWith("state.base"));
-    assert.equal(baseFamily.length, 1);
-    assert.equal(baseFamily[0].id, "state.base");
-
-    // version suffix without an existing base is a fresh record, not a route
-    const fresh = await tools.get("memory_write").execute(
-      "w3",
-      {
-        path: "state/only-v2.md",
-        kind: "state",
-        description: "Fresh versioned record",
-        concepts: ["beta"],
-        claims: ["x"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-    assert.match(fresh.content[0].text, /Memory file written/);
-    assert.equal(fresh.details.frontmatter.id, "state.only-v2");
-
-    // concept containment: new set is a superset of an existing record's set -> reject with hint
-    await tools.get("memory_write").execute(
-      "w4",
-      {
-        path: "state/report.md",
-        kind: "state",
-        description: "Deploy report",
-        concepts: ["deployment", "rollback"],
-        claims: ["report"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-    const rejected = await tools.get("memory_write").execute(
-      "w5",
-      {
-        path: "state/report-summary.md",
-        kind: "state",
-        description: "Deploy report summary",
-        concepts: ["deployment", "rollback", "incident"],
-        claims: ["summary"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-    assert.match(rejected.content[0].text, /Similar state record @state\.report/);
-    assert.match(rejected.content[0].text, /forceCreate:true/);
-    assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.report-summary.md")));
-
-    // forceCreate bypasses the containment reject
-    const forced = await tools.get("memory_write").execute(
-      "w6",
-      {
-        path: "state/report-summary.md",
-        kind: "state",
-        forceCreate: true,
-        description: "Deploy report summary",
-        concepts: ["deployment", "rollback", "incident"],
-        claims: ["summary"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-    assert.match(forced.content[0].text, /Memory file written/);
-
-    // events are append-only and never deduped
-    await tools
-      .get("memory_write")
-      .execute(
-        "w7",
-        { path: "events/e1.md", kind: "event", description: "E1", concepts: ["deployment"], claims: ["x"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    const eventCreate = await tools
-      .get("memory_write")
-      .execute(
-        "w8",
-        { path: "events/e2.md", kind: "event", description: "E2", concepts: ["deployment"], claims: ["y"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    assert.match(eventCreate.content[0].text, /Memory file written/);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test("memory_write merge writes the distill, supersedes targets, and skips already-superseded ids", async () => {
   const { root, workspace, settings } = fixture();
   try {
@@ -1730,43 +1478,6 @@ test("memory_write merge writes the distill, supersedes targets, and skips alrea
       );
     assert.match(bad.content[0].text, /Memory ID not found: @event\.nope/);
     assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.bad.md")));
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("memory_search list mode reports cluster warnings for same-kind concept groups", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
-    registerMemorySearch(pi, settings);
-    const signal = toolSignal();
-    const cwd = { cwd: workspace };
-    const extras = ["login", "session", "refresh", "logout"];
-    for (const extra of extras) {
-      await tools.get("memory_write").execute(
-        `w-${extra}`,
-        {
-          path: `state/auth-${extra}.md`,
-          kind: "state",
-          description: `Auth ${extra}`,
-          concepts: ["auth-flow", extra],
-          claims: [extra],
-        },
-        signal,
-        () => {},
-        cwd,
-      );
-    }
-    const result = await tools.get("memory_search").execute("check", {}, signal, () => {}, cwd);
-    assert.match(result.content[0].text, /4 state records share concept "auth-flow", candidates for merge/);
-    assert.match(result.content[0].text, /@state\.auth-login/);
-    assert.match(result.content[0].text, /Merge: memory_write\(\{ path: "state\/auth-flow-summary\.md"/);
-    assert.match(result.content[0].text, /supersedes: \["@state\.auth-login"/);
-    assert.equal(result.details.clusters.length, 1);
-    assert.equal(result.details.clusters[0].kind, "state");
-    assert.equal(result.details.clusters[0].concept, "auth-flow");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1864,34 +1575,6 @@ test("memory_write rejects over-long summary and description but not stored long
     });
     assert.doesNotMatch(overwrite.content[0].text, /max 300/);
     assert.match(fs.readFileSync(path.join(memoryDir, "records", "state.legacy.md"), "utf-8"), /fresh/);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("memory_search list mode never proposes merging events and bounds cluster warnings", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemorySearch(pi, settings);
-    const memoryDir = getMemoryDir(settings, workspace);
-    for (let i = 1; i <= 6; i++) {
-      writeDatedRecord(memoryDir, `event.noisy-${i}`, "event", "# E", "2026-03-01T00:00:00.000Z", ["noisy"]);
-    }
-    for (let c = 1; c <= 7; c++) {
-      for (let i = 1; i <= 4; i++) {
-        writeDatedRecord(memoryDir, `state.c${c}-${i}`, "state", "# S", "2026-03-01T00:00:00.000Z", [`topic-${c}`]);
-      }
-    }
-    const result = await tools
-      .get("memory_search")
-      .execute("c", { limit: 1 }, toolSignal(), () => {}, { cwd: workspace });
-    const text = result.content[0].text;
-    assert.doesNotMatch(text, /share concept "noisy"/);
-    assert.ok(result.details.clusters.every((cluster) => cluster.kind === "state"));
-    assert.equal(result.details.clusters.length, 7);
-    assert.equal((text.match(/records share concept/g) ?? []).length, 5);
-    assert.match(text, /\+2 more clusters/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -2077,7 +1760,7 @@ test("pre-write dedup: similar state ID without concepts is rejected with candid
   }
 });
 
-test("memory_write supersedes bypasses ID-family route and containment reject", async () => {
+test("memory_write with supersedes skips the similar-state reject", async () => {
   const { root, workspace, settings } = fixture();
   try {
     const { pi, tools } = fakePi();
@@ -2100,7 +1783,7 @@ test("memory_write supersedes bypasses ID-family route and containment reject", 
       cwd,
     );
 
-    // containment would reject this superset of concepts; supersedes is the explicit dedup decision
+    // report-summary would be rejected as similar to report; supersedes is the explicit dedup decision
     const merged = await tools.get("memory_write").execute(
       "w2",
       {
@@ -2122,7 +1805,7 @@ test("memory_write supersedes bypasses ID-family route and containment reject", 
       "state.report-summary",
     );
 
-    // ID-family would route state.base-v2 onto @state.base; supersedes keeps the new record separate
+    // the same holds for a versioned id
     await tools
       .get("memory_write")
       .execute(
@@ -2146,7 +1829,7 @@ test("memory_write supersedes bypasses ID-family route and containment reject", 
       () => {},
       cwd,
     );
-    assert.doesNotMatch(versioned.content[0].text, /routed to overwrite/);
+    assert.match(versioned.content[0].text, /Memory file written: records\/state\.base-v2\.md/);
     assert.equal(versioned.details.frontmatter.id, "state.base-v2");
     assert.equal(
       readMemoryFile(findMemoryFileById(memoryDir, "@state.base")).frontmatter.supersededBy,
@@ -2243,7 +1926,6 @@ test("memory_search without a query lists records and filters by kind", async ()
       all.content[0].text,
       /records\/state\.runtime\.md \(@state\.runtime\)\n {4}state, today: Runtime config/,
     );
-    assert.doesNotMatch(all.content[0].text, /Cluster warnings/);
 
     const events = await tools.get("memory_search").execute("l2", { kind: "event" }, signal, () => {}, cwd);
     assert.equal(events.details.count, 1);
@@ -2255,9 +1937,7 @@ test("memory_search without a query lists records and filters by kind", async ()
     // a blank query is still list mode, and search mode is unchanged
     const blank = await tools.get("memory_search").execute("l3", { query: "   " }, signal, () => {}, cwd);
     assert.equal(blank.details.mode, "list");
-    const searched = await tools
-      .get("memory_search")
-      .execute("s1", { query: "runtime", searchIn: "description" }, signal, () => {}, cwd);
+    const searched = await tools.get("memory_search").execute("s1", { query: "runtime" }, signal, () => {}, cwd);
     assert.equal(searched.details.mode, "search");
     assert.equal(searched.details.count, 1);
     assert.equal(searched.details.results[0].id, "state.runtime");
@@ -2376,7 +2056,6 @@ test("memory_search on a project without memory leaves the project dir absent", 
 
     assert.equal((await run({})).details.count, 0);
     await run({ query: "anything" });
-    await run({ query: "topic", searchIn: "concepts" });
     assert.equal(fs.existsSync(memoryDir), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -2574,7 +2253,7 @@ test("natural-language search breaks match-count ties by recency, newest first",
     const files = new Map(
       getMemoryCatalog(memoryDir).map((entry) => [entry.path, memoryFileFromCatalogEntry(memoryDir, entry)]),
     );
-    const hits = searchMemoryFiles({ files, query: "deploy run", searchIn: "content" });
+    const hits = searchMemoryFiles({ files, query: "deploy run" });
     assert.equal(hits.length, 2);
     assert.equal(hits[0].path, path.join("records", "event.z-new.md"));
     assert.equal(hits[1].path, path.join("records", "event.a-old.md"));
@@ -2594,7 +2273,7 @@ test("match count still wins over recency", () => {
     const files = new Map(
       getMemoryCatalog(memoryDir).map((entry) => [entry.path, memoryFileFromCatalogEntry(memoryDir, entry)]),
     );
-    const hits = searchMemoryFiles({ files, query: "deploy rollback", searchIn: "content" });
+    const hits = searchMemoryFiles({ files, query: "deploy rollback" });
     assert.equal(hits[0].path, path.join("records", "event.old-dense.md"));
     assert.equal(hits[0].matchCount, 2);
     assert.equal(hits[1].matchCount, 1);
@@ -2626,30 +2305,9 @@ test("regex mode ranks by recency when every hit ties at match count", () => {
     const files = new Map(
       getMemoryCatalog(memoryDir).map((entry) => [entry.path, memoryFileFromCatalogEntry(memoryDir, entry)]),
     );
-    const hits = searchMemoryFiles({ files, query: "fail.*build", searchIn: "content" });
+    const hits = searchMemoryFiles({ files, query: "fail.*build" });
     assert.equal(hits.length, 2);
     assert.equal(hits[0].path, path.join("records", "event.omega-recent.md"));
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("exact-concept search ranks by recency when all hits tie at term count", () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const memoryDir = getMemoryDir(settings, workspace);
-    fs.mkdirSync(path.join(memoryDir, "records"), { recursive: true });
-    writeDatedRecord(memoryDir, "event.auth-early", "event", "# Auth early\n", "2026-01-01T00:00:00.000Z", [
-      "auth-flow",
-    ]);
-    writeDatedRecord(memoryDir, "event.auth-late", "event", "# Auth late\n", "2026-09-13T00:00:00.000Z", ["auth-flow"]);
-
-    const files = new Map(
-      getMemoryCatalog(memoryDir).map((entry) => [entry.path, memoryFileFromCatalogEntry(memoryDir, entry)]),
-    );
-    const hits = searchMemoryFiles({ files, query: "auth-flow", searchIn: "concepts" });
-    assert.equal(hits.length, 2);
-    assert.equal(hits[0].path, path.join("records", "event.auth-late.md"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -2830,7 +2488,7 @@ test("opening a project expires its unused records, and a disabled prune leaves 
   }
 });
 
-test("memory_read and search hits count as use", async () => {
+test("memory_read shows claims in full, accepts the old view name, and reads count as use", async () => {
   const { root, workspace, settings } = fixture();
   try {
     const { pi, tools } = fakePi();
@@ -2847,7 +2505,12 @@ test("memory_read and search hits count as use", async () => {
 
     const read = await run("memory_read", { path: "@event.opened" });
     assert.match(read.content[0].text, /\nUpdated: \d{4}-\d{2}-\d{2} \(today\)\n/);
-    await run("memory_search", { query: "found", searchIn: "description" });
+    assert.match(read.content[0].text, /## Claims\n- opened claim/);
+    const oldName = await run("memory_read", { path: "@event.opened", view: "knowledge" });
+    assert.equal(oldName.content[0].text, read.content[0].text);
+    const brief = await run("memory_read", { path: "@event.opened", view: "summary" });
+    assert.doesNotMatch(brief.content[0].text, /## Claims/);
+    await run("memory_search", { query: "found" });
     assert.deepEqual(readIds().sort(), ["event.found", "event.opened"]);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

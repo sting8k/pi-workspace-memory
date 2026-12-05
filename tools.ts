@@ -6,14 +6,9 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "@sinclair/typebox";
 import {
   buildStructuredMemoryContent,
-  type CompactClusterReport,
   deleteMemoryFile,
   ensureProjectMemoryInitialized,
-  expandConceptSearchFamilies,
   filterSupersededEntries,
-  findCompactClusters,
-  findConceptContainmentDuplicate,
-  findIdFamilyRoute,
   findMemoryBacklinks,
   findMemoryFileById,
   findSimilarStates,
@@ -26,7 +21,6 @@ import {
   markRecordSuperseded,
   memoryFileFromCatalogEntry,
   memoryTimestamp,
-  normalizeConceptSearchQuery,
   normalizeMemoryConcepts,
   noteMemoryRead,
   parseMemoryFacts,
@@ -40,7 +34,7 @@ import {
   validateMemoryContent,
   writeMemoryFile,
 } from "./memoryMdCore.js";
-import { type SearchField, searchMemoryFiles } from "./search-engine.js";
+import { searchMemoryFiles } from "./search-engine.js";
 import type {
   ConceptDuplicateHint,
   MemoryFrontmatter,
@@ -380,7 +374,7 @@ export function registerMemoryRead(pi: ExtensionAPI, settings: MemoryMdSettings)
     name: "memory_read",
     label: "Memory Read",
     description:
-      "Read a project memory file by relative path or stable @id with full, summary, or knowledge projection",
+      "Read a project memory record by stable @id or relative path. full (default) returns everything stored; summary returns only its description, summary and labels.",
     parameters: Type.Object({
       path: Type.String({
         description:
@@ -388,13 +382,14 @@ export function registerMemoryRead(pi: ExtensionAPI, settings: MemoryMdSettings)
       }),
       view: Type.Optional(
         Type.Union([Type.Literal("full"), Type.Literal("summary"), Type.Literal("knowledge")], {
-          description: "Projection to return: full Markdown, compact summary, or semantic knowledge only",
+          description: 'full (default) or summary; "knowledge" is an old name for full',
         }),
       ),
     }),
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const { path: pathOrId, view = "full" } = params as { path: string; view?: MemoryReadView };
+      const { path: pathOrId, view: requestedView } = params as { path: string; view?: MemoryReadView | "knowledge" };
+      const view: MemoryReadView = requestedView === "summary" ? "summary" : "full";
       const memoryDir = getMemoryDir(settings, ctx.cwd);
 
       try {
@@ -484,8 +479,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
       concepts: Type.Optional(
         Type.Array(
           Type.String({
-            description:
-              "2-5 reusable topic keywords; states without concepts are skipped by duplicate checks and merge hints",
+            description: "2-5 reusable topic keywords",
           }),
         ),
       ),
@@ -619,15 +613,15 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         const legacyPath = resolveMemoryPath(memoryDir, relPath);
         const legacyExists = fs.existsSync(legacyPath);
         const legacyExisting = legacyExists ? readMemoryFile(legacyPath) : null;
-        let target = resolveMemoryWriteTarget(
+        const target = resolveMemoryWriteTarget(
           memoryDir,
           relPath,
           requestedKind,
           legacyExisting?.frontmatter.id,
           legacyExisting?.frontmatter.kind,
         );
-        let targetExists = fs.existsSync(target.filePath);
-        let existingPath = targetExists ? target.filePath : legacyExists && legacyExisting ? legacyPath : null;
+        const targetExists = fs.existsSync(target.filePath);
+        const existingPath = targetExists ? target.filePath : legacyExists && legacyExisting ? legacyPath : null;
 
         // Pre-write lifecycle guard: dated state IDs are refused (they read as events).
         if (!forceCreate && target.kind === "state" && isDatedMemoryId(target.id)) {
@@ -636,34 +630,18 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           );
         }
 
-        // Pre-write dedup for state creates only (events are append-only and untouched):
-        // deterministic ID-family routes to an overwrite; concept containment and ID-token similarity
-        // reject with a hint naming the existing record(s).
-        // A non-empty supersedes list is itself the dedup decision, so it skips both checks.
-        let routedTo: string | null = null;
+        // Pre-write dedup for state creates only (events are append-only and untouched): a new state whose
+        // ID tokens are contained in a live state's ID is rejected with a hint naming the existing record(s).
+        // A non-empty supersedes list is itself the dedup decision, so it skips the check.
         if (!forceCreate && !supersedes?.length && !targetExists && target.kind === "state") {
-          const route = findIdFamilyRoute(memoryDir, target.id);
-          if (route) {
-            target = { filePath: route.filePath, id: route.id, kind: "state" };
-            targetExists = true;
-            existingPath = target.filePath;
-            routedTo = route.id;
-          } else {
-            const containment = findConceptContainmentDuplicate(memoryDir, target.kind, normalizedConcepts ?? []);
-            if (containment) {
-              throw new Error(
-                `Similar state record @${containment.id} exists (concepts: ${containment.concepts.join(", ")}). Overwrite it by writing to '${containment.path}', or pass forceCreate:true to create a separate record.`,
-              );
-            }
-            const similar = findSimilarStates(memoryDir, target.id).slice(0, MAX_SIMILAR_STATE_HINTS);
-            if (similar.length) {
-              const lines = similar.map(
-                (entry) => `- @${entry.id} ('${entry.path}'): ${(entry.description ?? "No description").slice(0, 160)}`,
-              );
-              throw new Error(
-                `Similar state records exist:\n${lines.join("\n")}\nOverwrite one by writing to its path, or supersede it, or pass forceCreate:true to create a separate record.`,
-              );
-            }
+          const similar = findSimilarStates(memoryDir, target.id).slice(0, MAX_SIMILAR_STATE_HINTS);
+          if (similar.length) {
+            const lines = similar.map(
+              (entry) => `- @${entry.id} ('${entry.path}'): ${(entry.description ?? "No description").slice(0, 160)}`,
+            );
+            throw new Error(
+              `Similar state records exist:\n${lines.join("\n")}\nOverwrite one by writing to its path, or supersede it, or pass forceCreate:true to create a separate record.`,
+            );
           }
         }
 
@@ -842,9 +820,8 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           }
         }
 
-        const status = routedTo
-          ? `Memory file routed to overwrite: ${relTarget} (@${target.id}) (ID-family match)`
-          : operation === "overwrite"
+        const status =
+          operation === "overwrite"
             ? `Memory file overwritten: ${relTarget} (@${target.id})`
             : `Memory file written: ${relTarget} (@${target.id})`;
         const responseParts = [status];
@@ -965,24 +942,8 @@ export function registerMemoryDelete(pi: ExtensionAPI, settings: MemoryMdSetting
   });
 }
 
-const MAX_CLUSTER_WARNINGS = 5;
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 200;
-
-// Cluster warnings replace the old memory_check discovery: state records sharing a canonical
-// concept are reported with a ready-to-copy merge call (memory_write + supersedes). Only the
-// largest clusters are shown so the warning block stays bounded on big projects.
-function formatClusterWarnings(clusters: CompactClusterReport[]): string {
-  if (!clusters.length) return "";
-  const shown = clusters.slice(0, MAX_CLUSTER_WARNINGS);
-  const sections = shown.map((cluster) => {
-    const ids = cluster.ids.map((id) => `@${id}`);
-    const merge = `memory_write({ path: "state/${cluster.concept}-summary.md", description: "${cluster.concept} summary", supersedes: [${cluster.ids.map((id) => `"@${id}"`).join(", ")}] })`;
-    return `- ${cluster.ids.length} ${cluster.kind} records share concept "${cluster.concept}", candidates for merge: [${ids.join(", ")}]\n  Merge: ${merge}`;
-  });
-  const more = clusters.length > shown.length ? `\n- +${clusters.length - shown.length} more clusters` : "";
-  return `\n\nCluster warnings (${clusters.length} cluster${clusters.length > 1 ? "s" : ""}):\n${sections.join("\n")}${more}`;
-}
 
 // One label rule for both output modes: the supersede marker is shown only when the superseding
 // record still exists, which is the same condition that hides the record from default results.
@@ -1037,15 +998,9 @@ function buildMemoryListResult(
       ? `Memory files: page ${pageNumber} is past the last page (${total} records, ${pages} page${pages > 1 ? "s" : ""}, ${pageSize} per page)`
       : `Memory files (showing ${total ? start + 1 : 0}-${start + files.length} of ${total}, newest first)`;
   const next = start + files.length < total ? `\n\nMore: memory_search({ ${nextArgs.join(", ")} })` : "";
-  const clusters = findCompactClusters(memoryDir);
   return {
-    content: [
-      {
-        type: "text" as const,
-        text: `${header}:\n\n${list}${next}${pageNumber === 1 ? formatClusterWarnings(clusters) : ""}`,
-      },
-    ],
-    details: { mode: "list", files, count: files.length, total, page: pageNumber, limit: pageSize, clusters },
+    content: [{ type: "text" as const, text: `${header}:\n\n${list}${next}` }],
+    details: { mode: "list", files, count: files.length, total, page: pageNumber, limit: pageSize },
   };
 }
 
@@ -1054,31 +1009,16 @@ export function registerMemorySearch(pi: ExtensionAPI, settings: MemoryMdSetting
     name: "memory_search",
     label: "Memory Search",
     description:
-      "Search memory files by content, tags, or description, or omit query to list records with their @id." +
+      "Search every field of the project's memory records, or omit query to list records with their @id." +
       " Supports regex (e.g. 'typescript|javascript', 'fail.*build')." +
       " Multi-word queries use OR logic ranked by relevance -- use keywords, not full sentences." +
-      " Without a query it lists records newest first, `limit` (default 50) per `page`, and reports state-record clusters that could be merged into one record.",
+      " Without a query it lists records newest first, `limit` (default 50) per `page`.",
     parameters: Type.Object({
       query: Type.Optional(
         Type.String({
           description:
             "Search terms or regex pattern (e.g. 'hook|inject', 'fail.*build'). Multi-word = OR ranked by relevance. Omit to list records (see limit/page).",
         }),
-      ),
-      searchIn: Type.Optional(
-        Type.Union(
-          [
-            Type.Literal("content"),
-            Type.Literal("tags"),
-            Type.Literal("description"),
-            Type.Literal("summary"),
-            Type.Literal("concepts"),
-            Type.Literal("claims"),
-            Type.Literal("id"),
-            Type.Literal("all"),
-          ],
-          { description: "Where to search; defaults to all. Ignored when query is omitted." },
-        ),
       ),
       kind: Type.Optional(
         Type.Union([Type.Literal("state"), Type.Literal("event")], {
@@ -1099,16 +1039,8 @@ export function registerMemorySearch(pi: ExtensionAPI, settings: MemoryMdSetting
     }),
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const {
-        query,
-        searchIn = "all",
-        kind,
-        includeSuperseded,
-        limit,
-        page,
-      } = params as {
+      const { query, kind, includeSuperseded, limit, page } = params as {
         query?: string;
-        searchIn?: SearchField;
         kind?: "state" | "event";
         includeSuperseded?: boolean;
         limit?: number;
@@ -1122,42 +1054,8 @@ export function registerMemorySearch(pi: ExtensionAPI, settings: MemoryMdSetting
         const catalogEntries = getMemoryCatalog(memoryDir);
         const visibleEntries = includeSuperseded ? catalogEntries : filterSupersededEntries(memoryDir, catalogEntries);
         const fileMap = new Map<string, import("./types.js").MemoryFile>();
-        const needsContent = searchIn === "content" || searchIn === "all";
-        for (const entry of visibleEntries) {
-          fileMap.set(
-            entry.path,
-            needsContent
-              ? memoryFileFromCatalogEntry(memoryDir, entry)
-              : {
-                  path: path.join(memoryDir, entry.path),
-                  frontmatter: {
-                    id: entry.id,
-                    kind: entry.kind,
-                    description: entry.description,
-                    summary: entry.summary,
-                    concepts: entry.concepts,
-                    claims: entry.claims,
-                    tags: entry.tags,
-                    created: entry.created,
-                    updated: entry.updated,
-                  },
-                  content: "",
-                },
-          );
-        }
-
-        const normalizedQuery = searchIn === "concepts" ? normalizeConceptSearchQuery(memoryDir, query) : query;
-        const conceptAliasFamilies =
-          searchIn === "concepts" && normalizedQuery.trim()
-            ? expandConceptSearchFamilies(memoryDir, normalizedQuery.split(/\s+/))
-            : undefined;
-        const hits = searchMemoryFiles({
-          files: fileMap,
-          query: normalizedQuery,
-          searchIn,
-          kind,
-          conceptAliasFamilies,
-        });
+        for (const entry of visibleEntries) fileMap.set(entry.path, memoryFileFromCatalogEntry(memoryDir, entry));
+        const hits = searchMemoryFiles({ files: fileMap, query, kind });
 
         const catalogByPath = new Map(catalogEntries.map((entry) => [entry.path, entry]));
         const results = hits.map((h) => {
@@ -1172,7 +1070,7 @@ export function registerMemorySearch(pi: ExtensionAPI, settings: MemoryMdSetting
             match: h.snippet,
             matchCount: h.matchCount,
             matchedIn: h.matchedIn,
-            next: `memory_read({ path: "@${id}", view: "knowledge" })`,
+            next: `memory_read({ path: "@${id}" })`,
           };
         });
 
@@ -1197,7 +1095,7 @@ export function registerMemorySearch(pi: ExtensionAPI, settings: MemoryMdSetting
                       .join("\n\n")}`,
             },
           ],
-          details: { mode: "search", results, count: results.length, query: normalizedQuery },
+          details: { mode: "search", results, count: results.length, query },
         };
       } catch (error) {
         return {
