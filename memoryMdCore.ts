@@ -704,8 +704,13 @@ function normalizeStructuredRelations(relations: Record<string, string> = {}): R
   return normalized;
 }
 
+/**
+ * The body of a structured write: facts and notes only. The summary and the description live in
+ * frontmatter, where the catalog, search and the injected list read them; repeating one of them as the
+ * body's heading was about 10% of the stored bytes. `memory_read` full prints the summary either way.
+ */
 export function buildStructuredMemoryContent(fields: StructuredMemoryFields & { description: string }): string {
-  const lines: string[] = [`# ${fields.summary ?? fields.description}`];
+  const lines: string[] = [];
   const normalizedFacts = normalizeStructuredFacts(fields.facts);
   const normalizedRelations = normalizeStructuredRelations(fields.relations);
 
@@ -713,10 +718,10 @@ export function buildStructuredMemoryContent(fields: StructuredMemoryFields & { 
     ...Object.entries(normalizedFacts).map(([key, value]) => `${key} = ${JSON.stringify(value)}`),
     ...Object.entries(normalizedRelations).map(([key, target]) => `${key} -> ${target}`),
   ];
-  if (factLines.length) lines.push("", MEMORY_FACTS_START, ...factLines, MEMORY_FACTS_END);
-  if (fields.notes) lines.push("", "## Notes", fields.notes);
+  if (factLines.length) lines.push(MEMORY_FACTS_START, ...factLines, MEMORY_FACTS_END);
+  if (fields.notes) lines.push(...(lines.length ? [""] : []), "## Notes", fields.notes);
 
-  return `${lines.join("\n")}\n`;
+  return lines.length ? `${lines.join("\n")}\n` : "";
 }
 
 function pushListSection(lines: string[], title: string, values?: string[]): void {
@@ -750,12 +755,12 @@ export function formatMemoryRead(memory: MemoryFile, view: MemoryReadView = "ful
     pushListSection(lines, "Concepts", concepts);
     return `${lines.join("\n")}\n`;
   }
-  // full: everything stored. Concepts and claims live in frontmatter, so they go ahead of the body;
-  // the body already opens with the summary unless it was written as raw content.
+  // full: everything stored. Summary, concepts and claims live in frontmatter, so they go ahead of the
+  // body; records written before the summary moved out of the body still open with it.
   if (summary && !memory.content.startsWith(`# ${summary}`)) lines.push("", "## Summary", summary);
   pushListSection(lines, "Concepts", concepts);
   pushListSection(lines, "Claims", claims);
-  return [...lines, "", memory.content].join("\n");
+  return memory.content ? [...lines, "", memory.content].join("\n") : `${lines.join("\n")}\n`;
 }
 function recordInfoFromFilePath(filePath: string): { id: string; kind: MemoryKind } | null {
   const parts = path.normalize(filePath).split(path.sep);

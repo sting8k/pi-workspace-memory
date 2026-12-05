@@ -64,7 +64,7 @@ Default to `event`; use `state` only for knowledge still true tomorrow. Update s
 
 ## Write semantics
 
-`memory_write` generates compact Markdown from structured fields — `summary`, `concepts`, `claims`, `facts` (JSON scalars/arrays; nested objects flatten to dotted keys), `relations` (`@id` links to existing records in the same project; unknown or self targets are rejected), `notes` (loaded only in full view). One machine-checkable facts block per record:
+`memory_write` generates compact Markdown from structured fields. The summary is stored once, in frontmatter, and the body holds only the facts block and the notes — `summary`, `concepts`, `claims`, `facts` (JSON scalars/arrays; nested objects flatten to dotted keys), `relations` (`@id` links to existing records in the same project; unknown or self targets are rejected), `notes` (loaded only in full view). One machine-checkable facts block per record:
 
 ```markdown
 <!-- memory:facts:v1 -->
@@ -93,7 +93,7 @@ Nothing is removed for being old. The clock is the project's own *write-days*: d
 
 Reads are kept in `.usage.json` next to the records. Tracking starts the day a project is first seen by this version, and that day counts as a touch of every record, so nothing expires before the project has 8 further write-days. Every removal is logged in `.pruned.log`. `pruneAfterDays: 0` turns all of it off.
 
-`memory_search` hides superseded records by default (`includeSuperseded: true` to list them); list mode (no query) shows records newest first, `limit` (default 50, max 200) per `page` with a ready-to-copy next-page call. A query is matched against every field of a record. `memory_read` returns everything stored (claims and concepts, then the body with facts, relations and notes); `view: "summary"` returns only the description, summary and concepts. It reads hidden records and appends a supersede note. The full view also lists "Referenced by": live records whose relations point at this one, grouped by relation name (up to 20). The catalog rebuilds entirely from frontmatter; no migration needed.
+`memory_search` hides superseded records by default (`includeSuperseded: true` to list them); list mode (no query) shows records newest first, `limit` (default 50, max 200) per `page` with a ready-to-copy next-page call. A query is matched against every field of a record. `memory_read` returns everything stored (summary, claims and concepts, then the body with facts, relations and notes); `view: "summary"` returns only the description, summary and concepts. It reads hidden records and appends a supersede note. The full view also lists "Referenced by": live records whose relations point at this one, grouped by relation name (up to 20). The catalog rebuilds entirely from frontmatter; no migration needed.
 
 ## Configuration
 

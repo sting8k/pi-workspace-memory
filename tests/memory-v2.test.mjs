@@ -275,8 +275,6 @@ test("memory_write overwrite response includes compact diff and renderer stats",
     assert.match(text, /── diff ──\n:\d+(?:-\d+)?/);
     assert.match(text, /- summary: "First summary"/);
     assert.match(text, /\+ summary: "Second summary"/);
-    assert.match(text, /- # First summary/);
-    assert.match(text, /\+ # Second summary/);
     assert.equal(result.details.diff.text, text.split("\n\n")[1]);
     assert.equal(result.details.diff.additions, result.details.diff.newLines.length);
     assert.equal(result.details.diff.removals, result.details.diff.oldLines.length);
@@ -671,17 +669,20 @@ test("structured memory records read back in full and are searchable", () => {
     assert.equal("content" in catalogEntry, false);
     assert.equal("facts" in catalogEntry, false);
     assert.equal("relations" in catalogEntry, false);
-    assert.doesNotMatch(content, /^## Summary$/m);
+    // The body carries facts and notes only: the summary is stored once, in frontmatter.
+    assert.doesNotMatch(content, /^#[^#]/m);
+    assert.doesNotMatch(content, /V3 optimizes/);
     assert.doesNotMatch(content, /^## Concepts$/m);
     assert.doesNotMatch(content, /^## Claims$/m);
 
-    // full prints everything stored: claims and concepts from frontmatter, then the body as written.
+    // full prints everything stored: summary, claims and concepts from frontmatter, then the body.
     const full = formatMemoryRead(memory);
+    assert.match(full, /## Summary\nV3 optimizes semantic memory reads with compact projections/);
     assert.match(full, /## Claims\n- Structured records avoid loading prose when facts are enough/);
     assert.match(full, /## Concepts\n- identity-addressed-record/);
     assert.match(full, /benchmark\.v3\.write_ms = 0\.269/);
     assert.match(full, /Evidence prose/);
-    assert.doesNotMatch(full, /^## Summary$/m);
+    assert.equal(full.match(/V3 optimizes/g).length, 1);
 
     const summary = formatMemoryRead(memory, "summary");
     assert.match(summary, /## Concepts/);
