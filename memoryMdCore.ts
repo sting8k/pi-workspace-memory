@@ -554,6 +554,7 @@ export function buildStructuredMemoryContent(fields: StructuredMemoryFields & { 
  * A legacy body opens with `# <summary>` or `# <description>`, both of which live in frontmatter now.
  * Every overwrite drops that line, so a record stops showing two summaries as soon as it is written
  * again, and a later body write cannot carry a stale title into the notes. Any other title is text.
+ * Both sides are compared without trailing whitespace: a stored summary can end in a newline.
  */
 export function stripStoredTitleLine(memory: MemoryFile): string {
   const content = memory.content ?? "";
@@ -561,7 +562,8 @@ export function stripStoredTitleLine(memory: MemoryFile): string {
   const lines = content.split("\n");
   const first = lines.findIndex((line) => line.trim());
   if (first < 0) return content;
-  if (![summary, description].some((value) => value && lines[first] === `# ${value}`)) return content;
+  const title = lines[first].trimEnd();
+  if (![summary, description].some((value) => value && `# ${value}`.trimEnd() === title)) return content;
   lines.splice(first, lines[first + 1]?.trim() === "" ? 2 : 1);
   return lines.join("\n");
 }

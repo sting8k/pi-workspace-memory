@@ -1368,6 +1368,12 @@ test("a partial body update carries every stored body shape over without losing 
       { name: "prose before the facts block", body: `Intro prose.\n\n${factsBlock}\n\nAfter prose.\n`, head: {} },
       { name: "no facts block", body: "Just free Markdown.\n\n- a list item\n", head: {} },
       { name: "empty remainder", body: `${factsBlock}\n`, head: {} },
+      {
+        // one real record stores a summary ending in a newline; the title line is still a duplicate
+        name: "summary stored with trailing whitespace",
+        body: `# A stored summary\n\n${factsBlock}\n\nTail prose.\n`,
+        head: { summary: "A stored summary\n" },
+      },
     ];
 
     for (const [index, shape] of shapes.entries()) {
@@ -1386,7 +1392,7 @@ test("a partial body update carries every stored body shape over without losing 
       // no body field passed: the body is kept as stored, minus a first line that repeats the stored
       // summary or description (both live in frontmatter now)
       await write({ path: `state/shape-${index}.md`, kind: "state", description: "Legacy title" });
-      const titleLine = [shape.head.summary, "Legacy title"].filter(Boolean).map((value) => `# ${value}`);
+      const titleLine = [shape.head.summary, "Legacy title"].filter(Boolean).map((value) => `# ${value}`.trimEnd());
       const expected = titleLine.includes(shape.body.split("\n")[0])
         ? shape.body.split("\n").slice(2).join("\n")
         : shape.body.replace(/^\n+/, "");
@@ -1402,7 +1408,7 @@ test("a partial body update carries every stored body shape over without losing 
       });
       assert.notEqual(result.details?.error, true, `${shape.name}: partial write`);
       const after = readMemoryFile(filePath).content;
-      const dropped = [shape.head.summary, "Legacy title"].filter(Boolean).map((value) => `# ${value}`);
+      const dropped = [shape.head.summary, "Legacy title"].filter(Boolean).map((value) => `# ${value}`.trimEnd());
       for (const line of shape.body.split("\n")) {
         const text = line.trim();
         if (!text || text.startsWith("<!-- memory:facts") || text === "port = 8080" || text === "## Notes") continue;
