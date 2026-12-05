@@ -490,7 +490,7 @@ function assertItemLengths(claims: string[] | undefined, facts: Record<string, M
   if (!over.length) return;
   throw new Error(
     `too long: ${over.map(([item, length]) => `${item} (${length} chars)`).join(", ")} (limit ${MAX_ITEM_CHARS} chars each, up to ${accepted} accepted). ` +
-      "A claim or a fact is one statement: split it, or leave the detail where it already lives and name that place.",
+      "A claim or a fact is one statement: split it, or name the place the detail already lives.",
   );
 }
 
@@ -501,7 +501,7 @@ function assertRecordSize(storedText: string): void {
   const asKb = (value: number) => `${(value / 1024).toFixed(1)} KB`;
   throw new Error(
     `record is ${bytes} bytes as stored, ${asKb(bytes)} (max ${MAX_RECORD_BYTES} bytes, ${asKb(MAX_RECORD_BYTES)}). ` +
-      "Keep what is current in this record, give each lasting rule or decision its own record, and leave out what the repository or the logs already hold.",
+      "Keep what is current, give each lasting rule its own record, and name the place the rest already lives.",
   );
 }
 
@@ -510,17 +510,18 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
     name: "memory_write",
     label: "Memory Write",
     description:
-      "Create or replace a structured project memory record. Logical state/ and events/ paths are stored under records/<stable-id>.md. " +
-      "Prefer summary, tags, claims, facts, relations, and optional notes over long prose. " +
-      "state = current truth: overwrite the same id instead of adding snapshots. " +
-      "A new state needs lifespan: 'standing' = true until someone changes it (rules, preferences, architecture, environment); " +
-      "'working' = true while the work is in flight (progress, plan, spec, handoff). " +
-      "Events and working states that are neither written nor read while the project moves on are removed automatically; standing states never are. " +
-      "event = a milestone, decision, or result worth recalling later, not a per-action log. " +
-      "Never store session-local details (pids, /tmp paths, idle/busy status, unpushed SHAs). " +
-      "relations: name -> @id of an existing record in this project; prefer common names (follows, extends, corrects, builds_on, refines, depends_on, related). " +
-      'To merge N records into one, write the distilled record with supersedes: ["@a", "@b", ...]; the new record is written first, then each listed record is marked superseded so it drops out of injection and listings. ' +
-      "The first write in a project creates the local memory structure automatically.",
+      "Create or replace a project memory record: one small note a later session needs and cannot get from the repo. " +
+      `Max ${MAX_RECORD_BYTES / 1024} KB per record as stored, ${MAX_ITEM_CHARS} chars per claim or fact value. Use claims and facts, not prose. ` +
+      "state = what is true now about one topic: overwrite the same id, drop what is no longer current. " +
+      "A new state needs lifespan: 'standing' = holds until changed (rule, preference, architecture, environment), one item per record; " +
+      "'working' = where in-flight work stands and what is next. " +
+      "event = a milestone, decision or result worth recalling: the conclusion, not the report or a per-action log. " +
+      "Events and working states left unread and unwritten while the project moves on are removed automatically; standing states never. " +
+      "Do not copy what the repo holds; name the place. No session-local details (pids, /tmp paths, idle/busy status, unpushed SHAs). " +
+      "Change a record with this tool, not by editing its file. " +
+      "relations: name -> @id of an existing record (follows, extends, corrects, builds_on, refines, depends_on, related). " +
+      'supersedes: ["@a", ...] merges records: this one is written, the listed ones are hidden. ' +
+      "The first write creates the project's memory.",
     parameters: Type.Object({
       path: Type.String({
         description: "Relative .md path under logical state/ or events/, or records/<stable-id>.md",
@@ -529,7 +530,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         Type.String({ description: "Full Markdown content; optional when structured fields are provided" }),
       ),
       description: Type.String({
-        description: `Concise purpose shown in the recent-memory index (max ${MAX_DESCRIPTION_CHARS} chars)`,
+        description: `The line every later session sees: the point, not the topic (max ${MAX_DESCRIPTION_CHARS} chars)`,
       }),
       summary: Type.Optional(
         Type.String({
@@ -556,7 +557,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           Type.String({ description: "Target @id of an existing record in this project (e.g. @state.runtime)" }),
         ),
       ),
-      notes: Type.Optional(Type.String({ description: "Optional prose/evidence rendered after structured knowledge" })),
+      notes: Type.Optional(Type.String({ description: "Short prose that fits neither claims nor facts" })),
       tags: Type.Optional(Type.Array(Type.String({ description: "2-5 short keywords" }))),
       sensitive: Type.Optional(
         Type.Boolean({
@@ -959,8 +960,7 @@ export function registerMemoryDelete(pi: ExtensionAPI, settings: MemoryMdSetting
   pi.registerTool({
     name: "memory_delete",
     label: "Memory Delete",
-    description:
-      "Delete a project memory record by stable @id or path, then update derived catalog and concept dictionary",
+    description: "Delete a project memory record by stable @id or path, then update the derived catalog",
     parameters: Type.Object({
       path: Type.String({ description: "Stable @id or memory path to delete" }),
     }),

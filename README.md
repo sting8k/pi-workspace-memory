@@ -25,7 +25,7 @@ Project-scoped Markdown memory for the Pi coding agent — durable state, report
      └── .catalog.json    slim rebuildable index    (derived)
 ```
 
-- `state` = still-current facts; `event` = append-only reports. Writes are identity-addressed: `memory_write(path="events/foo.md", kind="event")` stores `records/event.foo.md` (legacy `state/`/`events/` paths remain readable).
+- `state` = what is true now about one topic, overwritten in place; `event` = a milestone, decision or result worth recalling, the conclusion rather than the report. Writes are identity-addressed: `memory_write(path="events/foo.md", kind="event")` stores `records/event.foo.md` (legacy `state/`/`events/` paths remain readable).
 - Cross-session updates: when another session (or any external write) changes project memory, the next turn appends a compact `+ ~ −` notice listing changed ids (message-append mode). Append-only, so the system prompt and cached prefix stay byte-identical.
 - No init tool, no git layer: the first `memory_write` creates `records/` and the written record only; reads never create a project directory. A linked git worktree uses its main checkout's slug, so every worktree of a repo shares one memory (submodules keep their own). Renaming or moving a project folder needs no manual step; see below.
 
