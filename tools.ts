@@ -129,7 +129,8 @@ function hasSecretValue(text: string): boolean {
   });
 }
 
-function hasSensitiveMemoryInput(value: unknown): boolean {
+/** Exported for scripts/recompute-sensitive.mjs, so a one-off pass uses this detection, not a copy. */
+export function hasSensitiveMemoryInput(value: unknown): boolean {
   if (typeof value === "string") return hasSecretValue(value);
   if (Array.isArray(value)) return value.some((entry) => hasSensitiveMemoryInput(entry));
   if (typeof value === "object" && value !== null) {
@@ -155,6 +156,8 @@ function buildMemoryWriteWarnings(input: {
   content?: string;
   finalSensitive: boolean;
   detectedSensitive: boolean;
+  keptSensitive?: boolean;
+  secretFields?: string[];
 }): string[] {
   const warnings: string[] = [];
   if (!input.summary?.trim()) warnings.push("Add a one-sentence summary so future searches do not need full prose.");
@@ -165,9 +168,20 @@ function buildMemoryWriteWarnings(input: {
     warnings.push("Raw content is long; prefer structured fields plus short notes.");
   }
   if (input.detectedSensitive && input.finalSensitive) {
-    warnings.push("Sensitive-looking content was marked sensitive and will not be injected automatically.");
+    warnings.push(
+      "A secret-shaped value in the description, tags or id marked this record sensitive: its line stays out of the injected list and the change notice.",
+    );
+  } else if (input.keptSensitive) {
+    warnings.push(
+      "This record keeps the sensitive flag it was stored with: its line stays out of the injected list and the change notice. Pass sensitive: false to clear it.",
+    );
   } else if (input.finalSensitive) {
-    warnings.push("Sensitive record will not be injected automatically.");
+    warnings.push("Sensitive: this record's line stays out of the injected list and the change notice.");
+  }
+  if (input.secretFields?.length) {
+    warnings.push(
+      `Secret-shaped value in ${input.secretFields.join(", ")}: the record stays listed, since only the description, tags and id are shown without being asked for. Pass sensitive: true to keep its line out of the injected list.`,
+    );
   }
   return warnings;
 }
@@ -483,7 +497,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
       sensitive: Type.Optional(
         Type.Boolean({
           description:
-            "Mark this record as non-injectable sensitive memory. Secret-shaped values (API keys, tokens, private keys, key=value secrets) are detected automatically; set true for credentials written in prose.",
+            "Keep this record's line out of the injected list and the change notice. Set automatically when a secret-shaped value is in the description, tags or id; a secret elsewhere only warns.",
         }),
       ),
       kind: Type.Optional(
@@ -577,17 +591,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             relations,
             notes,
           });
-
-        const detectedSensitive = hasSensitiveMemoryInput({
-          content: memoryContent,
-          description,
-          facts,
-          relations,
-          summary,
-          claims,
-          notes,
-          tags: labels,
-        });
 
         const contentValidation = validateMemoryContent(memoryContent);
         if (!contentValidation.valid) throw new Error(contentValidation.error);
@@ -687,7 +690,18 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           );
         }
 
-        const finalSensitive = sensitive === undefined ? detectedSensitive : sensitive;
+        // The flag hides the record's description and tags from the injected list and the change notice,
+        // and nothing else: memory_read and memory_search ignore it. So only a secret in a field that is
+        // shown without being asked for is a reason to flag; elsewhere the write only warns.
+        const detectedSensitive = hasSensitiveMemoryInput({ description, tags: labels, id: target.id });
+        const secretFields = Object.entries({ summary, claims, facts, relations, notes, content })
+          .filter(([, value]) => hasSensitiveMemoryInput(value))
+          .map(([field]) => field);
+        // Omitted on an overwrite keeps a stored flag (same shape as lifespan): the flags that remain are
+        // mostly the writer's explicit ones, with nothing for the rules to re-detect, so an update that
+        // does not mention it must not unflag the record. An explicit false clears it.
+        const keptSensitive = sensitive === undefined && existing?.frontmatter.sensitive === true;
+        const finalSensitive = sensitive === undefined ? detectedSensitive || keptSensitive : sensitive;
         const today = getCurrentDate();
         const frontmatter: MemoryFrontmatter = {
           ...existing?.frontmatter,
@@ -774,6 +788,8 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           content,
           finalSensitive,
           detectedSensitive,
+          keptSensitive,
+          secretFields,
         });
         const writeWarnings = formatMemoryWriteWarnings(warnings);
         const operation = beforeRaw === undefined ? "create" : "overwrite";

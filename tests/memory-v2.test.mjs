@@ -160,30 +160,74 @@ test("memory_write create returns success with soft quality warnings", async () 
   }
 });
 
-test("memory_write marks sensitive-looking records as non-injectable", async () => {
+test("the sensitive flag follows the fields it hides: description and tags, not the body", async () => {
   const { root, workspace, settings } = fixture();
   try {
     const { pi, tools } = fakePi();
     registerMemoryWrite(pi, settings);
-    const result = await tools.get("memory_write").execute(
-      "write-sensitive",
-      {
-        path: "events/ops-access.md",
-        kind: "event",
-        description: "Ops access token path",
-        summary: "Ops access details include credential paths",
-        claims: ["Sensitive records should not be injected automatically"],
-        facts: { db_password: "r9mXm9Eo0GMbj9Qw" },
-      },
-      new AbortController().signal,
-      () => {},
-      { cwd: workspace },
-    );
+    const write = (args) =>
+      tools.get("memory_write").execute("w", args, new AbortController().signal, () => {}, { cwd: workspace });
+    const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
 
-    assert.equal(result.details.frontmatter.sensitive, true);
-    assert.match(result.content[0].text, /Sensitive-looking content was marked sensitive/);
-    const context = buildMemoryContext(settings, workspace);
-    assert.doesNotMatch(context, /Ops access token path/);
+    // a secret in the body or claims is not hidden by the flag, so it does not set it
+    const body = await write({
+      path: "events/ops-access.md",
+      kind: "event",
+      description: "Ops access token path",
+      summary: "Ops access details include credential paths",
+      claims: [`token ${secret}`],
+      facts: { db_password: "r9mXm9Eo0GMbj9Qw" },
+    });
+    assert.equal(body.details.frontmatter.sensitive, undefined);
+    assert.match(body.content[0].text, /Secret-shaped value in claims, facts: the record stays listed/);
+    assert.match(buildMemoryContext(settings, workspace), /Ops access token path/);
+
+    // in the description it is shown in the injected list, so it is flagged
+    const shown = await write({
+      path: "events/shown.md",
+      kind: "event",
+      description: `Deploy key ${secret}`,
+      claims: ["x"],
+    });
+    assert.equal(shown.details.frontmatter.sensitive, true);
+    assert.match(shown.content[0].text, /secret-shaped value in the description, tags or id marked this record/);
+    assert.doesNotMatch(buildMemoryContext(settings, workspace), /Deploy key/);
+
+    // an overwrite that does not mention the flag keeps it; an explicit false clears it
+    const kept = await write({
+      path: "events/shown.md",
+      kind: "event",
+      description: "Deploy key rotated away",
+      claims: ["x"],
+    });
+    assert.equal(kept.details.frontmatter.sensitive, true);
+    assert.match(kept.content[0].text, /keeps the sensitive flag it was stored with/);
+    const unflagged = await write({
+      path: "events/shown.md",
+      kind: "event",
+      description: "Deploy key rotated away",
+      claims: ["x"],
+      sensitive: false,
+    });
+    assert.equal(unflagged.details.frontmatter.sensitive, undefined);
+
+    // the caller always wins, both ways
+    const forced = await write({
+      path: "events/forced.md",
+      kind: "event",
+      description: "No secret",
+      claims: ["x"],
+      sensitive: true,
+    });
+    assert.equal(forced.details.frontmatter.sensitive, true);
+    const refused = await write({
+      path: "events/refused.md",
+      kind: "event",
+      description: `Deploy key ${secret}`,
+      claims: ["x"],
+      sensitive: false,
+    });
+    assert.equal(refused.details.frontmatter.sensitive, undefined);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -936,7 +980,7 @@ function toolSignal() {
 // Sensitive detection and flag recomputation
 // ============================================================================
 
-test("sensitive detection flags secret-shaped values, not concept words", async () => {
+test("secret detection reads value shapes, not words", async () => {
   const { root, workspace, settings } = fixture();
   try {
     const { pi, tools } = fakePi();
@@ -963,71 +1007,15 @@ test("sensitive detection flags secret-shaped values, not concept words", async 
       {
         path: "events/api-token.md",
         kind: "event",
-        description: "API token rotation",
+        description: "API token rotation ghp_8fK2xQ9vLmN3pR7tY1wZ5cB0dH4jA6sE2uGi",
         summary: "Access token replaced after rotation",
-        claims: ["New PAT ghp_8fK2xQ9vLmN3pR7tY1wZ5cB0dH4jA6sE2uGi in CI vars"],
+        claims: ["rotated"],
       },
       signal,
       () => {},
       { cwd: workspace },
     );
     assert.equal(credential.details.frontmatter.sensitive, true);
-    assert.match(credential.content[0].text, /Sensitive-looking content was marked sensitive/);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("memory_write sensitive flag follows caller and recomputes from new content", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
-    const signal = new AbortController().signal;
-    const write = (relPath, params) =>
-      tools
-        .get("memory_write")
-        .execute("write", { path: relPath, kind: "state", ...params }, signal, () => {}, { cwd: workspace });
-
-    // branch 1: explicit sensitive: true wins over harmless content
-    const explicit = await write("state/flag.md", {
-      description: "Flagged",
-      summary: "Explicitly sensitive",
-      sensitive: true,
-      claims: ["Caller controls the flag"],
-    });
-    assert.equal(explicit.details.frontmatter.sensitive, true);
-
-    // branch 2: explicit sensitive: false clears a previously sensitive record
-    const cleared = await write("state/flag.md", {
-      description: "Unflagged",
-      summary: "No longer sensitive",
-      sensitive: false,
-      claims: ["Caller clears the flag"],
-    });
-    assert.equal(cleared.details.frontmatter.sensitive, undefined);
-
-    // branch 3: no explicit flag + harmless new content recomputes instead of inheriting the old flag
-    await write("state/flag.md", {
-      description: "Sensitive secret path",
-      summary: "Contains api_token=Zq83kLm2Pw9xVb41 details",
-      claims: ["Stored as sensitive"],
-    });
-    const recomputed = await write("state/flag.md", {
-      description: "Public note",
-      summary: "Plain metadata",
-      claims: ["No longer sensitive-looking"],
-    });
-    assert.equal(recomputed.details.frontmatter.sensitive, undefined);
-    assert.doesNotMatch(recomputed.content[0].text, /marked sensitive/);
-
-    // and stays sensitive when the new content still looks sensitive
-    const kept = await write("state/flag.md", {
-      description: "Still secret",
-      summary: "Password rotation completed: password=Hx7kLq2mVz9pT4wE",
-      claims: ["Stays sensitive"],
-    });
-    assert.equal(kept.details.frontmatter.sensitive, true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
