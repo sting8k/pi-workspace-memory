@@ -1474,7 +1474,7 @@ test("a partial body update carries every stored body shape over without losing 
   }
 });
 
-test("memory_write rejects dated state IDs unless forceCreate bypasses", async () => {
+test("memory_write refuses a new dated state ID; a stored one can be overwritten", async () => {
   const { root, workspace, settings } = fixture();
   try {
     const { pi, tools } = fakePi();
@@ -1487,8 +1487,7 @@ test("memory_write rejects dated state IDs unless forceCreate bypasses", async (
       .get("memory_write")
       .execute("w1", { path: "state/deploy-20260725.md", kind: "state", ...base }, signal, () => {}, cwd);
     assert.match(rejected.content[0].text, /dated event ID/);
-    assert.match(rejected.content[0].text, /kind:'event'/);
-    assert.match(rejected.content[0].text, /forceCreate:true/);
+    assert.match(rejected.content[0].text, /events\//);
 
     const rejectedDashed = await tools
       .get("memory_write")
@@ -1519,7 +1518,7 @@ test("memory_write rejects dated state IDs unless forceCreate bypasses", async (
       );
     assert.match(eventWrite.content[0].text, /Memory file written/);
 
-    // forceCreate bypasses the block
+    // a forceCreate an older call still passes is ignored: the create stays refused
     const forced = await tools
       .get("memory_write")
       .execute(
@@ -1529,8 +1528,45 @@ test("memory_write rejects dated state IDs unless forceCreate bypasses", async (
         () => {},
         cwd,
       );
-    assert.match(forced.content[0].text, /Memory file written/);
-    assert.equal(forced.details.frontmatter.id, "state.deploy-20260725");
+    assert.match(forced.content[0].text, /dated event ID/);
+
+    // a dated state already stored can be overwritten, under records/ and at the legacy path
+    const memoryDir = getMemoryDir(settings, workspace);
+    writeMemoryFile(path.join(memoryDir, "records", "state.deploy-20260725.md"), "", {
+      id: "state.deploy-20260725",
+      kind: "state",
+      description: "Deploy run",
+      lifespan: "working",
+    });
+    upsertMemoryCatalog(memoryDir, path.join(memoryDir, "records", "state.deploy-20260725.md"));
+    const overwritten = await tools
+      .get("memory_write")
+      .execute("w6", { path: "state/deploy-20260725.md", ...base }, signal, () => {}, cwd);
+    assert.match(overwritten.content[0].text, /Memory file overwritten/);
+    const legacyPath = path.join(memoryDir, "state", "release-2026-07-26.md");
+    fs.mkdirSync(path.dirname(legacyPath), { recursive: true });
+    fs.writeFileSync(
+      legacyPath,
+      stringifyFrontmatter("", {
+        id: "state.release-2026-07-26",
+        kind: "state",
+        description: "Legacy dated state",
+        created: "2026-07-26T00:00:00.000Z",
+        updated: "2026-07-26T00:00:00.000Z",
+      }),
+    );
+    const legacy = await tools
+      .get("memory_write")
+      .execute(
+        "w7",
+        { path: "state/release-2026-07-26.md", description: "Legacy dated state", claims: ["kept"] },
+        signal,
+        () => {},
+        cwd,
+      );
+    assert.notEqual(legacy.details?.error, true);
+    // it is an overwrite, not a create, so it gets no similar-records note (it would name itself)
+    assert.doesNotMatch(legacy.content[0].text, /Similar state records/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1917,7 +1953,7 @@ test("supersedes hides old records, survives rebuild, and resurrects on delete",
   }
 });
 
-test("pre-write dedup: similar state ID without concepts is rejected with candidates, unrelated passes", async () => {
+test("a similar state ID is created with a note naming the similar records; an unrelated one has none", async () => {
   const { root, workspace, settings } = fixture();
   try {
     const { pi, tools } = fakePi();
@@ -1935,10 +1971,11 @@ test("pre-write dedup: similar state ID without concepts is rejected with candid
       description: "Arena meta recon",
       claims: ["b"],
     });
-    assert.match(similar.content[0].text, /Similar state records exist:/);
+    assert.notEqual(similar.details?.error, true);
+    assert.match(similar.content[0].text, /^Memory file written/);
+    assert.match(similar.content[0].text, /Similar state records exist/);
     assert.match(similar.content[0].text, /- @state\.arena \('records\/state\.arena\.md'\): Arena rules/);
-    assert.match(similar.content[0].text, /supersede it, or pass forceCreate:true/);
-    assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.my-project-arena-meta.md")));
+    assert.ok(fs.existsSync(path.join(memoryDir, "records", "state.my-project-arena-meta.md")));
 
     const unrelated = await write({
       path: "state/billing-webhooks.md",

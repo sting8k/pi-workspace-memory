@@ -605,9 +605,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             "States only, required when creating one; an overwrite keeps the stored value unless you pass a new one",
         }),
       ),
-      forceCreate: Type.Optional(
-        Type.Boolean({ description: "Bypass the dated-ID block and pre-write dedup checks and force a fresh record" }),
-      ),
       supersedes: Type.Optional(
         Type.Array(
           Type.String({
@@ -632,7 +629,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         tags,
         sensitive,
         lifespan,
-        forceCreate,
         supersedes,
       } = params as {
         path: string;
@@ -641,7 +637,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         tags?: string[];
         sensitive?: boolean;
         lifespan?: "standing" | "working";
-        forceCreate?: boolean;
         supersedes?: string[];
       } & StructuredMemoryFields;
       const memoryDir = getMemoryDir(settings, ctx.cwd);
@@ -676,27 +671,27 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         const targetExists = fs.existsSync(target.filePath);
         const existingPath = targetExists ? target.filePath : legacyExists && legacyExisting ? legacyPath : null;
 
-        // Pre-write lifecycle guard: dated state IDs are refused (they read as events).
-        if (!forceCreate && target.kind === "state" && isDatedMemoryId(target.id)) {
+        // A new state with a date in its id reads as an event, so it is refused. Only a create: the states
+        // already stored under a dated id (records/ or the legacy path) can still be overwritten.
+        if (!existingPath && target.kind === "state" && isDatedMemoryId(target.id)) {
           throw new Error(
-            `Memory ID '@${target.id}' looks like a dated event ID. Events are append-only; write it with kind:'event', or pass forceCreate:true to use a dated state ID.`,
+            `Memory ID '@${target.id}' looks like a dated event ID. A state holds what is true now: write a dated record under events/, or name the state without a date.`,
           );
         }
 
-        // Pre-write dedup for state creates only (events are append-only and untouched): a new state whose
-        // ID tokens are contained in a live state's ID is rejected with a hint naming the existing record(s).
-        // A non-empty supersedes list is itself the dedup decision, so it skips the check.
-        if (!forceCreate && !supersedes?.length && !targetExists && target.kind === "state") {
-          const similar = findSimilarStates(memoryDir, target.id).slice(0, MAX_SIMILAR_STATE_HINTS);
-          if (similar.length) {
-            const lines = similar.map(
-              (entry) => `- @${entry.id} ('${entry.path}'): ${(entry.description ?? "No description").slice(0, 160)}`,
-            );
-            throw new Error(
-              `Similar state records exist:\n${lines.join("\n")}\nOverwrite one by writing to its path, or supersede it, or pass forceCreate:true to create a separate record.`,
-            );
-          }
-        }
+        // A new state whose ID tokens are contained in a live state's ID is created, and the reply names
+        // the similar records: splitting a state into narrower ones is wanted (0015), a repeat is not, and
+        // the agent can tell which from the note. A non-empty supersedes list is the dedup decision already.
+        // Only a create: an overwrite at the legacy path is not new, and would list itself as similar.
+        const similarNote =
+          !supersedes?.length && !existingPath && target.kind === "state"
+            ? findSimilarStates(memoryDir, target.id)
+                .slice(0, MAX_SIMILAR_STATE_HINTS)
+                .map(
+                  (entry) =>
+                    `- @${entry.id} ('${entry.path}'): ${(entry.description ?? "No description").slice(0, 160)}`,
+                )
+            : [];
 
         const beforeRaw = existingPath ? fs.readFileSync(existingPath, "utf-8") : undefined;
         const existing = targetExists ? readMemoryFile(target.filePath) : legacyExisting;
@@ -1005,6 +1000,11 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             : `Memory file written: ${relTarget} (@${target.id})`;
         const responseParts = [status];
         if (initialized) responseParts.push(`Initialized project memory: ${memoryDir}`);
+        if (similarNote.length) {
+          responseParts.push(
+            `Similar state records exist; if this repeats one, write to its path instead:\n${similarNote.join("\n")}`,
+          );
+        }
         if (supersededIds.length) responseParts.push(`Superseded: ${supersededIds.map((id) => `@${id}`).join(", ")}`);
         if (skipped.length) {
           responseParts.push(`Skipped: ${skipped.map((entry) => `@${entry.id} (${entry.reason})`).join(", ")}`);
