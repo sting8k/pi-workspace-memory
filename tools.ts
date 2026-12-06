@@ -21,6 +21,8 @@ import {
   getMemoryDir,
   isDatedMemoryId,
   MAX_RECORD_BYTES,
+  MEMORY_FACTS_END,
+  MEMORY_FACTS_START,
   markRecordSuperseded,
   memoryFileFromCatalogEntry,
   memoryTimestamp,
@@ -162,13 +164,14 @@ function formatMemoryWriteWarnings(warnings: string[]): string {
 /**
  * `storedSummary`, `storedClaims` and `storedFacts` are the record as it stands after this write,
  * kept values included: the two "add a …" warnings are about the record, so a partial overwrite
- * never asks for a field it just carried over. `content` and `secretFields` are this call's input.
+ * never asks for a field it just carried over. `notes` and `secretFields` are this call's input.
  */
 function buildMemoryWriteWarnings(input: {
   storedSummary?: string;
   storedClaims?: string[];
   storedFacts?: Record<string, unknown>;
-  content?: string;
+  storedNotes?: string;
+  notes?: string;
   finalSensitive: boolean;
   detectedSensitive: boolean;
   keptSensitive?: boolean;
@@ -178,11 +181,11 @@ function buildMemoryWriteWarnings(input: {
   if (!input.storedSummary?.trim()) {
     warnings.push("Add a one-sentence summary so future searches do not need full prose.");
   }
-  if (!input.storedClaims?.length && Object.keys(input.storedFacts ?? {}).length === 0) {
+  if (!input.storedClaims?.length && Object.keys(input.storedFacts ?? {}).length === 0 && !input.storedNotes?.trim()) {
     warnings.push("Add at least one claim or fact for durable retrieval.");
   }
-  if (input.content && input.content.length > 800) {
-    warnings.push("Raw content is long; prefer structured fields plus short notes.");
+  if (input.notes && input.notes.length > 800) {
+    warnings.push("Notes are long; prefer claims and facts plus short notes.");
   }
   if (input.detectedSensitive && input.finalSensitive) {
     warnings.push(
@@ -462,7 +465,7 @@ function assertFieldLengths(description: string, summary?: string): void {
     const accepted = Math.floor(max * LENGTH_TOLERANCE);
     if (value && value.length > accepted) {
       throw new Error(
-        `${field} is ${value.length} chars (limit ${max}, up to ${accepted} accepted). Keep it to one short sentence and move longer text to claims, facts, notes, or content.`,
+        `${field} is ${value.length} chars (limit ${max}, up to ${accepted} accepted). Keep it to one short sentence and move longer text to claims, facts, or notes.`,
       );
     }
   }
@@ -562,9 +565,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
       path: Type.String({
         description: "Relative .md path under logical state/ or events/, or records/<stable-id>.md",
       }),
-      content: Type.Optional(
-        Type.String({ description: "Full Markdown content; optional when structured fields are provided" }),
-      ),
       description: Type.String({
         description: `The line every later session sees: the point, not the topic (max ${MAX_DESCRIPTION_CHARS} chars)`,
       }),
@@ -591,7 +591,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           Type.String({ description: "Target @id of an existing record in this project (e.g. @state.runtime)" }),
         ),
       ),
-      notes: Type.Optional(Type.String({ description: "Short prose that fits neither claims nor facts" })),
+      notes: Type.Optional(Type.String({ description: "Short prose or Markdown that fits neither claims nor facts" })),
       tags: Type.Optional(Type.Array(Type.String({ description: "2-5 short keywords" }))),
       sensitive: Type.Optional(
         Type.Boolean({
@@ -618,14 +618,14 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const {
         path: relPath,
-        content,
+        content: oldContent,
         description,
         summary,
         concepts,
         claims,
         facts,
         relations,
-        notes,
+        notes: passedNotes,
         tags,
         sensitive,
         lifespan,
@@ -652,8 +652,17 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         const initialized = ensureProjectMemoryInitialized(memoryDir);
         if (initialized) recordProjectOrigin(memoryDir, ctx.cwd);
 
-        if (content && (Object.keys(facts ?? {}).length || Object.keys(relations ?? {}).length || notes)) {
-          throw new Error("facts, relations, and notes are only generated when content is omitted");
+        // `content` is the old name of `notes`: a call that still passes it has it taken as notes.
+        if (oldContent !== undefined && passedNotes !== undefined) {
+          throw new Error("content is the old name of notes; pass notes only");
+        }
+        const notes = passedNotes ?? oldContent;
+        // The facts block markers inside notes would be parsed as the record's facts on the next read,
+        // and the quoted text would leave the notes. Key-values go in facts.
+        if (notes?.includes(MEMORY_FACTS_START) || notes?.includes(MEMORY_FACTS_END)) {
+          throw new Error(
+            `notes contain the facts block markers (${MEMORY_FACTS_START}); put key-values in facts instead`,
+          );
         }
         // One label field: a call that still passes concepts has them normalized and added to the tags.
         const labels = foldLabels(tags, concepts?.map(normalizeLabel).filter(Boolean));
@@ -766,8 +775,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         // minus the legacy title line, so nothing is reshaped by a write that does not touch it.
         const bodyPassed = facts !== undefined || relations !== undefined || notes !== undefined;
         const memoryContent =
-          content ??
-          (stored && !bodyPassed
+          stored && !bodyPassed
             ? existing
               ? stripStoredTitleLine(existing)
               : ""
@@ -778,12 +786,12 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
                 facts: effFacts,
                 relations: effRelations,
                 notes: effNotes,
-              }));
+              });
 
         // A create still needs something beyond the description; an overwrite may carry everything over.
-        if (!stored && !content && !effSummary && !effClaims?.length && !labels.length && !effNotes) {
+        if (!stored && !effSummary && !effClaims?.length && !labels.length && !effNotes) {
           const structured = Object.keys(effFacts ?? {}).length || Object.keys(effRelations ?? {}).length;
-          if (!structured) throw new Error("Either content or structured fields must be provided");
+          if (!structured) throw new Error("Pass at least one of summary, claims, facts, relations or notes");
         }
 
         // Only this write's input is validated; a kept value is carried as stored, the way a stored value
@@ -791,10 +799,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         assertFieldLengths(description, summary);
         const contentValidation = validateMemoryContent(memoryContent);
         if (!contentValidation.valid) throw new Error(contentValidation.error);
-        assertItemLengths(
-          claims,
-          parseMemoryFacts(content ?? buildStructuredMemoryContent({ description, facts })).facts,
-        );
+        assertItemLengths(claims, parseMemoryFacts(buildStructuredMemoryContent({ description, facts })).facts);
 
         // Only the writer knows whether a state is a standing truth or the status of work in flight,
         // and the answer decides whether it may ever expire, so a new state has to say.
@@ -837,11 +842,9 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         // so a typo or a non-record label never lands as a dangling edge. Only this write's relations are
         // checked: a kept one is carried as stored, and expiry may have removed what it points at.
         const passedRelations =
-          content !== undefined
-            ? parseMemoryFacts(content).relations
-            : relations !== undefined
-              ? parseMemoryFacts(buildStructuredMemoryContent({ description, relations })).relations
-              : {};
+          relations !== undefined
+            ? parseMemoryFacts(buildStructuredMemoryContent({ description, relations })).relations
+            : {};
         const badRelations = Object.entries(passedRelations).flatMap(([key, ref]) => {
           if (ref.slice(1) === target.id) return [`- ${key} -> ${ref} (points at this record)`];
           return findMemoryFileById(memoryDir, ref) ? [] : [`- ${key} -> ${ref} (not found)`];
@@ -856,7 +859,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         // and nothing else: memory_read and memory_search ignore it. So only a secret in a field that is
         // shown without being asked for is a reason to flag; elsewhere the write only warns.
         const detectedSensitive = hasSensitiveMemoryInput({ description, tags: labels, id: target.id });
-        const secretFields = Object.entries({ summary, claims, facts, relations, notes, content })
+        const secretFields = Object.entries({ summary, claims, facts, relations, notes })
           .filter(([, value]) => hasSensitiveMemoryInput(value))
           .map(([field]) => field);
         // Omitted on an overwrite keeps a stored flag (same shape as lifespan): the flags that remain are
@@ -954,9 +957,10 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         const warnings = buildMemoryWriteWarnings({
           storedSummary: effSummary,
           storedClaims: effClaims,
-          // the facts of the file as just written, so a raw-content write is judged by its body too
+          // the facts of the file as just written, so a kept raw body is judged by what it holds
           storedFacts: parseMemoryFacts(memoryContent).facts,
-          content,
+          storedNotes: effNotes,
+          notes,
           finalSensitive,
           detectedSensitive,
           keptSensitive,

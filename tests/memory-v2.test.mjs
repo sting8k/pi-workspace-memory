@@ -26,6 +26,7 @@ import {
   recordProjectOrigin,
   resolveMemoryPath,
   resolveMemoryWriteTarget,
+  splitStoredBody,
   sweepPrunableMemory,
   takeFollowNotice,
   upsertMemoryCatalog,
@@ -151,9 +152,9 @@ test("memory_write create returns success with soft quality warnings", async () 
     );
     assert.match(result.content[0].text, /Memory write warnings:/);
     assert.match(result.content[0].text, /Add a one-sentence summary/);
+    // the old `content` arrives as notes, and a record with notes is not asked for a claim or fact
     assert.deepEqual(result.details.warnings, [
       "Add a one-sentence summary so future searches do not need full prose.",
-      "Add at least one claim or fact for durable retrieval.",
     ]);
     assert.doesNotMatch(result.content[0].text, /overwritten|── diff ──/);
 
@@ -1072,7 +1073,7 @@ test("memory_write rejects over-long summary and description but not stored long
       assert.match(
         over.content[0].text,
         new RegExp(
-          `${field} is ${edge + 1} chars \\(limit ${limit}, up to ${edge} accepted\\).*claims, facts, notes, or content`,
+          `${field} is ${edge + 1} chars \\(limit ${limit}, up to ${edge} accepted\\).*claims, facts, or notes`,
         ),
       );
       assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.limits.md")));
@@ -1270,17 +1271,6 @@ test("an overwrite keeps every content field the call does not pass, and an empt
     });
     assert.match(emptied.content[0].text, /Add a one-sentence summary/);
 
-    // a raw-content body with a facts block counts as facts, though `facts` cannot be passed with it
-    const rawFacts = await write({
-      path: "state/raw-facts.md",
-      kind: "state",
-      lifespan: "standing",
-      description: "Raw content with a facts block",
-      summary: "Written as raw content",
-      content: [MEMORY_FACTS_START, 'mode = "live"', MEMORY_FACTS_END, "", "## Notes", "Prose."].join("\n"),
-    });
-    assert.notEqual(rawFacts.details?.error, true);
-    assert.doesNotMatch(rawFacts.content[0].text, /Add at least one claim or fact/);
     stored = read();
     assert.equal(stored.frontmatter.summary, undefined);
     assert.equal(stored.frontmatter.claims, undefined);
@@ -1371,6 +1361,56 @@ test("an overwrite drops a legacy body title that repeats the stored summary", a
     upsertMemoryCatalog(memoryDir, kept);
     await write({ path: "state/legacy-tags.md", kind: "state", description: "Tagged record", tags: ["t"] });
     assert.equal(readMemoryFile(kept).content, "Body that must not move.\n\n## Notes\nKept.\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a call that still passes content has it stored as notes, nothing duplicated or swallowed", async () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const { pi, tools } = fakePi();
+    registerMemoryWrite(pi, settings);
+    const memoryDir = getMemoryDir(settings, workspace);
+    const write = (args) => tools.get("memory_write").execute("w", args, toolSignal(), () => {}, { cwd: workspace });
+    const notesOf = (id) => splitStoredBody(readMemoryFile(path.join(memoryDir, "records", `${id}.md`))).notes;
+
+    // old-style content: a leading title equal to the summary, a `## Notes` heading of its own, a fence
+    const old = "# The summary\n\n## Notes\nFirst.\n\n```\n## not a heading\n```";
+    const written = await write({
+      path: "events/old-content.md",
+      description: "Old content",
+      summary: "The summary",
+      content: old,
+    });
+    assert.notEqual(written.details?.error, true);
+    assert.equal(notesOf("event.old-content"), old);
+    // a later partial overwrite carries it whole and doubles nothing
+    await write({ path: "events/old-content.md", description: "Old content", facts: { mode: "live" } });
+    assert.equal(notesOf("event.old-content"), old);
+    const body = readMemoryFile(path.join(memoryDir, "records", "event.old-content.md")).content;
+    assert.equal(body.split("# The summary").length - 1, 1);
+    assert.equal(body.split("## Notes").length - 1, 2);
+
+    // passed together with notes it is refused: it is the old name of the same field
+    const both = await write({ path: "events/both.md", description: "Both", content: "a", notes: "b" });
+    assert.match(both.content[0].text, /content is the old name of notes/);
+    assert.ok(!fs.existsSync(path.join(memoryDir, "records", "event.both.md")));
+    // and it no longer conflicts with facts or relations
+    const mixed = await write({ path: "events/mixed.md", description: "Mixed", content: "prose", facts: { a: 1 } });
+    assert.notEqual(mixed.details?.error, true);
+
+    // the plugin's own facts markers inside notes are refused, however they arrive
+    const quoted = [MEMORY_FACTS_START, "port = 1", MEMORY_FACTS_END].join("\n");
+    for (const field of ["notes", "content"]) {
+      const refused = await write({ path: `events/quoted-${field}.md`, description: "Quoted", [field]: quoted });
+      assert.match(refused.content[0].text, /put key-values in facts/, field);
+      assert.ok(!fs.existsSync(path.join(memoryDir, "records", `event.quoted-${field}.md`)), field);
+    }
+
+    // long notes warn, however they arrive
+    const long = await write({ path: "events/long.md", description: "Long", content: "x".repeat(801) });
+    assert.match(long.content[0].text, /Notes are long/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
