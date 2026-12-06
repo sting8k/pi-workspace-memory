@@ -541,7 +541,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
       "Create or replace a project memory record: one small note a later session needs and cannot get from the repo. " +
       `Max ${MAX_RECORD_BYTES / 1024} KB per record as stored, ${MAX_ITEM_CHARS} chars per claim or fact value. Use claims and facts, not prose. ` +
       "state = what is true now about one topic: overwrite the same id, drop what is no longer current. " +
-      "On an overwrite pass only what changes: other fields are kept, an empty value removes one. " +
+      "An overwrite passes description plus what changes: other fields are kept, an empty value removes one. " +
       "A new state needs lifespan: 'standing' = holds until changed (rule, preference, architecture, environment), one item per record; " +
       "'working' = where in-flight work stands and what is next. " +
       "event = a milestone, decision or result worth recalling: the conclusion, not the report or a per-action log. " +
