@@ -13,7 +13,7 @@ A project's memory directory was `projects/<slug>`, the slug being the lower-cas
 Measured on the real store (468 distinct working folders from session logs, 188 still on disk, 87 memory slugs):
 
 - 11 slugs holding 173 records have no folder on disk; the logs cannot say which of them were renamed.
-- Two slugs are shared by different folders: `piggery` (a repo, and the tool's own data folder) and `fastapi` (a lab folder, and a benchmark checkout).
+- Two slugs are each shared by two different folders: a repo and a tool's own data folder, and a lab folder and a benchmark checkout.
 - Git identity cannot be the key: 46 of the 78 folders behind live slugs have no `.git`, 22 have an origin remote, and four unrelated projects share one root commit because they come from a template.
 - A directory keeps its inode and creation time through rename and same-disk move (APFS; ext4, tmpfs, virtiofs on Linux). `cp -R`, `git clone` and a new directory get new ones. ext4 reuses an inode after a delete but with a different creation time. overlayfs reports creation time 0. Windows (NTFS) and WSL `/mnt` drives were not tested.
 

@@ -14,7 +14,7 @@ Measured on the real store (2042 live records) and on the session logs:
 - The limit in force was 16 KB measured on the body plus the claims, not on the stored file, so the number in the rejection was not the number `ls -l` shows.
 - Nothing bounded a single claim or fact value, so one paragraph-long claim could hold most of a record.
 
-The user ruled that a record is one small note (`@state.ruling-records-stay-small`): the oversized records are an architecture problem, not something to patch by hand or to solve by raising the cap. He approved 8 KB and 600 characters.
+The user ruled that a record is one small note: the oversized records are an architecture problem, not something to patch by hand or to solve by raising the cap. He approved 8 KB and 600 characters.
 
 ## Decision
 
