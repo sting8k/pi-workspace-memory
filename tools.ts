@@ -23,7 +23,6 @@ import {
   MAX_RECORD_BYTES,
   MEMORY_FACTS_END,
   MEMORY_FACTS_START,
-  markRecordSuperseded,
   memoryFileFromCatalogEntry,
   memoryTimestamp,
   missingWorkspaceRoot,
@@ -31,7 +30,6 @@ import {
   noteMemoryRead,
   parseMemoryFacts,
   readMemoryFile,
-  rebuildMemoryCatalog,
   recordProjectOrigin,
   resolveMemoryFile,
   resolveMemoryPath,
@@ -559,7 +557,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
       "Do not copy what the repo holds; name the place. No session-local details (pids, /tmp paths, idle/busy status, unpushed SHAs). " +
       "Change a record with this tool, not by editing its file. " +
       "relations: name -> @id of an existing record (follows, extends, corrects, builds_on, refines, depends_on, related). " +
-      'supersedes: ["@a", ...] merges records: this one is written, the listed ones are hidden. ' +
       "The first write creates the project's memory.",
     parameters: Type.Object({
       path: Type.String({
@@ -605,14 +602,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             "States only, required when creating one; an overwrite keeps the stored value unless you pass a new one",
         }),
       ),
-      supersedes: Type.Optional(
-        Type.Array(
-          Type.String({
-            description:
-              "Stable @id or path of records this write replaces; they are marked superseded. A non-empty list also skips the pre-write dedup checks.",
-          }),
-        ),
-      ),
     }),
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -629,7 +618,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         tags,
         sensitive,
         lifespan,
-        supersedes,
+        supersedes: retiredSupersedes,
       } = params as {
         path: string;
         content?: string;
@@ -690,10 +679,10 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
 
         // A new state whose ID tokens are contained in a live state's ID is created, and the reply names
         // the similar records: splitting a state into narrower ones is wanted (0015), a repeat is not, and
-        // the agent can tell which from the note. A non-empty supersedes list is the dedup decision already.
+        // the agent can tell which from the note.
         // Only a create: an overwrite at the legacy path is not new, and would list itself as similar.
         const similarNote =
-          !supersedes?.length && !existingPath && target.kind === "state"
+          !existingPath && target.kind === "state"
             ? findSimilarStates(memoryDir, target.id)
                 .slice(0, MAX_SIMILAR_STATE_HINTS)
                 .map(
@@ -810,34 +799,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           );
         }
 
-        // Validate supersede targets before any file is touched, so a bad reference never leaves
-        // a half-applied write behind. Already-superseded targets are skipped later (reported,
-        // not fatal). Structured fields are captured here for the merge receipt.
-        const supersedeTargets: Array<{
-          filePath: string;
-          id: string;
-          supersededBy?: string;
-          claims?: string[];
-          factKeys: string[];
-          labels: string[];
-        }> = [];
-        if (supersedes?.length) {
-          for (const ref of supersedes) {
-            const filePath = resolveMemoryFile(memoryDir, ref);
-            const memory = readMemoryFile(filePath);
-            if (!memory?.frontmatter.id) throw new Error(`Supersede target not found: ${ref}`);
-            if (memory.frontmatter.id === target.id) throw new Error(`A record cannot supersede itself: ${ref}`);
-            supersedeTargets.push({
-              filePath,
-              id: memory.frontmatter.id,
-              supersededBy: memory.frontmatter.supersededBy,
-              claims: memory.frontmatter.claims,
-              factKeys: Object.keys(parseMemoryFacts(memory.content).facts ?? {}),
-              labels: foldLabels(memory.frontmatter.tags, memory.frontmatter.concepts),
-            });
-          }
-        }
-
         // Relation targets must resolve to a record in this project, checked before any file is touched,
         // so a typo or a non-record label never lands as a dangling edge. Only this write's relations are
         // checked: a kept one is carried as stored, and expiry may have removed what it points at.
@@ -898,60 +859,12 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           keptFields.map((field) => [field, Buffer.byteLength(keptBytesOf(field), "utf-8")] as const),
         );
 
-        // Write-then-mark: the new record is written FIRST, so an interrupted run leaves the new
-        // record plus a few not-yet-hidden records (harmless duplication) instead of lost content.
         writeMemoryFile(target.filePath, memoryContent, frontmatter);
         const afterRaw = fs.readFileSync(target.filePath, "utf-8");
         const overwriteDiff = beforeRaw === undefined ? undefined : buildMemoryOverwriteDiff(beforeRaw, afterRaw);
         upsertMemoryCatalog(memoryDir, target.filePath);
 
-        // Mark superseded targets after the new record exists, so supersededBy always points at a
-        // live record. Targets a live record already supersedes are skipped and reported.
-        const supersededIds: string[] = [];
-        const skipped: Array<{ id: string; reason: string }> = [];
-        try {
-          for (const supersedeTarget of supersedeTargets) {
-            if (supersedeTarget.supersededBy && supersededByExists(memoryDir, supersedeTarget.supersededBy)) {
-              skipped.push({
-                id: supersedeTarget.id,
-                reason: `already superseded by @${supersedeTarget.supersededBy}`,
-              });
-              continue;
-            }
-            markRecordSuperseded(memoryDir, supersedeTarget.filePath, target.id);
-            supersededIds.push(supersedeTarget.id);
-          }
-        } catch (error) {
-          // Best-effort restore (not a guarantee): put back the target record (prior bytes when it
-          // pre-existed, otherwise delete the fresh file) and clear the markers already written.
-          try {
-            if (targetExists && beforeRaw !== undefined) {
-              fs.writeFileSync(target.filePath, beforeRaw);
-            } else {
-              fs.rmSync(target.filePath, { force: true });
-            }
-          } catch {
-            // ignore: the restore write failed or the file was already gone
-          }
-          for (const id of supersededIds) {
-            try {
-              const markedPath = findMemoryFileById(memoryDir, id);
-              const markedMemory = markedPath ? readMemoryFile(markedPath) : null;
-              if (markedPath && markedMemory) {
-                const restored = { ...markedMemory.frontmatter };
-                delete restored.supersededBy;
-                delete restored.supersededAt;
-                writeMemoryFile(markedPath, markedMemory.content, restored);
-              }
-            } catch {
-              // ignore per-record restore failures
-            }
-          }
-          rebuildMemoryCatalog(memoryDir);
-          throw new Error(`memory_write failed partway and was rolled back best-effort: ${(error as Error).message}`);
-        }
-
-        onOwnMutation?.(target.id, ...supersededIds);
+        onOwnMutation?.(target.id);
 
         const relTarget = path.relative(memoryDir, target.filePath);
         const warnings = buildMemoryWriteWarnings({
@@ -969,35 +882,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         const writeWarnings = formatMemoryWriteWarnings(warnings);
         const operation = beforeRaw === undefined ? "create" : "overwrite";
 
-        // Merge receipt: structured fields of each marked source the distilled
-        // record did NOT carry over. Claims match fuzzily (normalized equality
-        // or containment in the merged content); fact keys and labels exactly.
-        // Makes the merge loss visible at merge time, before passive prune can
-        // delete the source record for good.
-        const normalizeClaimText = (value: string) => value.toLowerCase().replace(/\s+/g, " ").trim();
-        const mergedFactKeys = new Set(Object.keys(parseMemoryFacts(memoryContent).facts ?? {}));
-        const mergedLabelSet = new Set(frontmatter.tags ?? []);
-        const mergedClaimSet = new Set((frontmatter.claims ?? []).map(normalizeClaimText));
-        const mergedContentNorm = normalizeClaimText(memoryContent);
-        const receipts: Array<{
-          id: string;
-          missingClaims: string[];
-          missingFactKeys: string[];
-          missingLabels: string[];
-        }> = [];
-        for (const source of supersedeTargets) {
-          if (!supersededIds.includes(source.id)) continue;
-          const missingClaims = (source.claims ?? []).filter((claim) => {
-            const norm = normalizeClaimText(claim);
-            return !mergedClaimSet.has(norm) && !mergedContentNorm.includes(norm);
-          });
-          const missingFactKeys = source.factKeys.filter((key) => !mergedFactKeys.has(key));
-          const missingLabels = source.labels.filter((label) => !mergedLabelSet.has(label));
-          if (missingClaims.length || missingFactKeys.length || missingLabels.length) {
-            receipts.push({ id: source.id, missingClaims, missingFactKeys, missingLabels });
-          }
-        }
-
         const status =
           operation === "overwrite"
             ? `Memory file overwritten: ${relTarget} (@${target.id})`
@@ -1009,9 +893,11 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             `Similar state records exist; if this repeats one, write to its path instead:\n${similarNote.join("\n")}`,
           );
         }
-        if (supersededIds.length) responseParts.push(`Superseded: ${supersededIds.map((id) => `@${id}`).join(", ")}`);
-        if (skipped.length) {
-          responseParts.push(`Skipped: ${skipped.map((entry) => `@${entry.id} (${entry.reason})`).join(", ")}`);
+        // supersedes left the schema; a call that still passes it must not believe the old record is hidden.
+        if (retiredSupersedes?.length) {
+          responseParts.push(
+            "supersedes is no longer applied: nothing was hidden. Remove an old record with memory_delete.",
+          );
         }
         if (clearedSuperseder) {
           responseParts.push(
@@ -1032,22 +918,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             }),
           );
         }
-        if (receipts.length) {
-          const receiptLines = receipts.map((r) => {
-            const parts: string[] = [];
-            if (r.missingClaims.length)
-              parts.push(`${r.missingClaims.length} claim(s): ${r.missingClaims.map((c) => `"${c}"`).join(", ")}`);
-            if (r.missingFactKeys.length)
-              parts.push(`${r.missingFactKeys.length} fact key(s): ${r.missingFactKeys.join(", ")}`);
-            if (r.missingLabels.length) parts.push(`${r.missingLabels.length} tag(s): ${r.missingLabels.join(", ")}`);
-            return `  @${r.id} - ${parts.join("; ")}`;
-          });
-          responseParts.push(
-            ["Merge receipt - not carried over (fold into this record or accept the loss):", ...receiptLines].join(
-              "\n",
-            ),
-          );
-        }
         if (writeWarnings) responseParts.push(writeWarnings);
         return {
           content: [{ type: "text", text: responseParts.join("\n\n") }],
@@ -1057,9 +927,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             initialized,
             diff: overwriteDiff,
             frontmatter: { ...frontmatter, id: target.id, kind: target.kind },
-            receipt: receipts,
-            superseded: supersededIds,
-            skipped,
             warnings,
           },
         };

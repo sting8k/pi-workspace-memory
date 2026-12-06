@@ -128,7 +128,9 @@ test("memory_write create returns success with soft quality warnings", async () 
   const { root, workspace, settings } = fixture();
   try {
     const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
+    // the ids reported to index.ts: only these are absorbed into the change-notice baseline
+    const reported = [];
+    registerMemoryWrite(pi, settings, (...ids) => reported.push(...ids));
     const signal = new AbortController().signal;
 
     const result = await tools.get("memory_write").execute(
@@ -170,6 +172,21 @@ test("memory_write create returns success with soft quality warnings", async () 
       );
     assert.notEqual(mismatched.details?.error, true);
     assert.equal(mismatched.details.frontmatter.kind, "event");
+
+    // the write reports the record it wrote; a refused write changed nothing and reports no id,
+    // so the next change notice stays truthful
+    assert.deepEqual(reported, ["event.create-diff", "event.wrong-kind"]);
+    const refused = await tools
+      .get("memory_write")
+      .execute(
+        "write-refused",
+        { path: "events/refused.md", description: "Refused", claims: ["c"], relations: { related: "@event.nope" } },
+        signal,
+        () => {},
+        { cwd: workspace },
+      );
+    assert.match(refused.content[0].text, /Relation targets must be other existing records/);
+    assert.deepEqual(reported, ["event.create-diff", "event.wrong-kind"]);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1695,170 +1712,6 @@ test("memory_write auto-initializes project memory on the first write only", asy
   }
 });
 
-test("memory_write merge writes the distill, supersedes targets, and skips already-superseded ids", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    // the ids reported to index.ts: only these are absorbed into the change-notice baseline
-    const reported = [];
-    registerMemoryWrite(pi, settings, (...ids) => reported.push(...ids));
-    registerMemorySearch(pi, settings);
-    const signal = toolSignal();
-    const cwd = { cwd: workspace };
-    const memoryDir = getMemoryDir(settings, workspace);
-
-    for (const name of ["e1", "e2", "e3"]) {
-      await tools
-        .get("memory_write")
-        .execute(
-          `w-${name}`,
-          { path: `events/${name}.md`, kind: "event", description: `Event ${name}`, claims: [`${name} detail`] },
-          signal,
-          () => {},
-          cwd,
-        );
-    }
-    await tools
-      .get("memory_write")
-      .execute(
-        "w-e0",
-        { path: "events/e0.md", kind: "event", description: "Event e0", claims: ["e0 detail"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    await tools.get("memory_write").execute(
-      "w-super",
-      {
-        path: "events/super.md",
-        kind: "event",
-        description: "Superseding event",
-        claims: ["super"],
-        supersedes: ["@event.e0"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-
-    const result = await tools.get("memory_write").execute(
-      "c1",
-      {
-        path: "state/incidents.md",
-        description: "Incident lifecycle summary",
-        summary: "Distilled from four events",
-        claims: ["distilled"],
-        supersedes: ["@event.e0", "@event.e1", "@event.e2", "@event.e3"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-    assert.match(result.content[0].text, /Memory file written: records\/state\.incidents\.md \(@state\.incidents\)/);
-    assert.match(result.content[0].text, /Superseded: @event\.e1, @event\.e2, @event\.e3/);
-    assert.match(result.content[0].text, /Skipped: @event\.e0 \(already superseded by @event\.super\)/);
-    assert.deepEqual(result.details.superseded, ["event.e1", "event.e2", "event.e3"]);
-    // the write reports the record it wrote and every record it marked superseded
-    assert.deepEqual(reported.slice(-4), ["state.incidents", "event.e1", "event.e2", "event.e3"]);
-    assert.deepEqual(result.details.skipped, [{ id: "event.e0", reason: "already superseded by @event.super" }]);
-
-    // distill exists first; marked records carry supersededBy pointing at it
-    assert.ok(fs.existsSync(path.join(memoryDir, "records", "state.incidents.md")));
-    for (const id of ["event.e1", "event.e2", "event.e3"]) {
-      const memory = readMemoryFile(findMemoryFileById(memoryDir, `@${id}`));
-      assert.equal(memory.frontmatter.supersededBy, "state.incidents");
-    }
-
-    // hidden from list mode and injection
-    const listDefault = await tools.get("memory_search").execute("l1", {}, signal, () => {}, cwd);
-    assert.ok(!listDefault.content[0].text.includes("@event.e1"));
-    const context = buildMemoryContext(settings, workspace);
-    assert.ok(context.includes("state.incidents"));
-    assert.ok(!context.includes("event.e1"));
-
-    // validation: a missing supersede id aborts before anything is written
-    const beforeBad = reported.length;
-    const bad = await tools
-      .get("memory_write")
-      .execute(
-        "c2",
-        { path: "state/bad.md", description: "Bad merge", claims: ["bad"], supersedes: ["@event.nope"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    assert.match(bad.content[0].text, /Memory ID not found: @event\.nope/);
-    assert.ok(!fs.existsSync(path.join(memoryDir, "records", "state.bad.md")));
-    // a rejected write changed nothing, so it reports no id and the next notice stays truthful
-    assert.equal(reported.length, beforeBad);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("memory_write rollback restores a pre-existing distill target when marking fails", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
-    const signal = toolSignal();
-    const cwd = { cwd: workspace };
-    const memoryDir = getMemoryDir(settings, workspace);
-
-    // Pre-existing distill target with known content
-    await tools
-      .get("memory_write")
-      .execute(
-        "w1",
-        { path: "state/benchmark.md", kind: "state", description: "Benchmark conclusions v1", claims: ["v1 content"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    const distillPath = path.join(memoryDir, "records", "state.benchmark.md");
-    const beforeRaw = fs.readFileSync(distillPath, "utf-8");
-
-    // Supersede target that will fail during the mark step (read-only file -> EACCES)
-    await tools
-      .get("memory_write")
-      .execute(
-        "w2",
-        { path: "events/old.md", kind: "event", description: "Old event", claims: ["old"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    const oldPath = path.join(memoryDir, "records", "event.old.md");
-    fs.chmodSync(oldPath, 0o444);
-
-    const result = await tools.get("memory_write").execute(
-      "c1",
-      {
-        path: "state/benchmark.md",
-        description: "Benchmark conclusions v2",
-        claims: ["v2 content"],
-        supersedes: ["@event.old"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-    assert.match(result.content[0].text, /rolled back best-effort/);
-
-    // The pre-existing distill target is restored byte-for-byte, not deleted
-    assert.equal(fs.readFileSync(distillPath, "utf-8"), beforeRaw);
-    // The failed target was never marked
-    assert.equal(readMemoryFile(oldPath).frontmatter.supersededBy, undefined);
-    // Catalog is consistent with the restored file
-    assert.equal(
-      getMemoryCatalog(memoryDir).find((entry) => entry.id === "state.benchmark").description,
-      "Benchmark conclusions v1",
-    );
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 // ============================================================================
 // Round 3: consolidated tool surface (write absorbs compact + init, search absorbs list)
 // ============================================================================
@@ -1895,7 +1748,7 @@ test("rebuildMemoryCatalog reconstructs supersededBy from frontmatter", async ()
   }
 });
 
-test("supersedes hides old records, survives rebuild, and resurrects on delete", async () => {
+test("a stored supersede marker hides the old record, survives rebuild, and resurrects on delete", async () => {
   const { root, workspace, settings } = fixture();
   try {
     const { pi, tools } = fakePi();
@@ -1916,21 +1769,19 @@ test("supersedes hides old records, survives rebuild, and resurrects on delete",
         () => {},
         cwd,
       );
-    const writeB = await tools.get("memory_write").execute(
-      "w-b",
-      {
-        path: "events/b.md",
-        kind: "event",
-        description: "Record B",
-        claims: ["b"],
-        supersedes: ["@event.c"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-    assert.match(writeB.content[0].text, /Superseded: @event\.c/);
-    assert.deepEqual(writeB.details.superseded, ["event.c"]);
+    // a call that still passes supersedes hides nothing, and is told so
+    const writeB = await tools
+      .get("memory_write")
+      .execute(
+        "w-b",
+        { path: "events/b.md", description: "Record B", claims: ["b"], supersedes: ["@event.c"] },
+        signal,
+        () => {},
+        cwd,
+      );
+    assert.match(writeB.content[0].text, /supersedes is no longer applied: nothing was hidden.*memory_delete/);
+    assert.equal(readMemoryFile(findMemoryFileById(memoryDir, "@event.c")).frontmatter.supersededBy, undefined);
+    markSuperseded(memoryDir, "event.c", "event.b");
 
     // marker persisted on the old record's frontmatter + catalog
     const cPath = findMemoryFileById(memoryDir, "@event.c");
@@ -1964,19 +1815,10 @@ test("supersedes hides old records, survives rebuild, and resurrects on delete",
     assert.ok(!buildMemoryContext(settings, workspace).includes("event.c"));
 
     // transitive chain: A supersedes B -> both B and C hidden
-    await tools.get("memory_write").execute(
-      "w-a",
-      {
-        path: "events/a.md",
-        kind: "event",
-        description: "Record A",
-        claims: ["a"],
-        supersedes: ["@event.b"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
+    await tools
+      .get("memory_write")
+      .execute("w-a", { path: "events/a.md", description: "Record A", claims: ["a"] }, signal, () => {}, cwd);
+    markSuperseded(memoryDir, "event.b", "event.a");
     const contextAfterA = buildMemoryContext(settings, workspace);
     assert.ok(!contextAfterA.includes("event.b"));
     assert.ok(!contextAfterA.includes("event.c"));
@@ -2030,86 +1872,6 @@ test("a similar state ID is created with a note naming the similar records; an u
   }
 });
 
-test("memory_write with supersedes skips the similar-state reject", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
-    const signal = toolSignal();
-    const cwd = { cwd: workspace };
-    const memoryDir = getMemoryDir(settings, workspace);
-
-    await tools.get("memory_write").execute(
-      "w1",
-      {
-        path: "state/report.md",
-        kind: "state",
-        description: "Deploy report",
-        tags: ["deployment", "rollback"],
-        claims: ["report"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-
-    // report-summary would be rejected as similar to report; supersedes is the explicit dedup decision
-    const merged = await tools.get("memory_write").execute(
-      "w2",
-      {
-        path: "state/report-summary.md",
-        kind: "state",
-        description: "Deploy report summary",
-        tags: ["deployment", "rollback", "incident"],
-        claims: ["summary"],
-        supersedes: ["@state.report"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-    assert.match(merged.content[0].text, /Memory file written: records\/state\.report-summary\.md/);
-    assert.match(merged.content[0].text, /Superseded: @state\.report/);
-    assert.equal(
-      readMemoryFile(findMemoryFileById(memoryDir, "@state.report")).frontmatter.supersededBy,
-      "state.report-summary",
-    );
-
-    // the same holds for a versioned id
-    await tools
-      .get("memory_write")
-      .execute(
-        "w3",
-        { path: "state/base.md", kind: "state", description: "Base config", tags: ["alpha"], claims: ["base"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    const versioned = await tools.get("memory_write").execute(
-      "w4",
-      {
-        path: "state/base-v2.md",
-        kind: "state",
-        description: "Base config v2",
-        tags: ["alpha"],
-        claims: ["v2"],
-        supersedes: ["@state.base"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-    assert.match(versioned.content[0].text, /Memory file written: records\/state\.base-v2\.md/);
-    assert.equal(versioned.details.frontmatter.id, "state.base-v2");
-    assert.equal(
-      readMemoryFile(findMemoryFileById(memoryDir, "@state.base")).frontmatter.supersededBy,
-      "state.base-v2",
-    );
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test("memory_write on a superseded record clears the marker and reports it", async () => {
   const { root, workspace, settings } = fixture();
   try {
@@ -2131,13 +1893,8 @@ test("memory_write on a superseded record clears the marker and reports it", asy
       );
     await tools
       .get("memory_write")
-      .execute(
-        "w2",
-        { path: "events/new.md", kind: "event", description: "New", claims: ["new"], supersedes: ["@event.old"] },
-        signal,
-        () => {},
-        cwd,
-      );
+      .execute("w2", { path: "events/new.md", description: "New", claims: ["new"] }, signal, () => {}, cwd);
+    markSuperseded(memoryDir, "event.old", "event.new");
     const hidden = await tools.get("memory_search").execute("l1", {}, signal, () => {}, cwd);
     assert.ok(!hidden.content[0].text.includes("@event.old"));
 
@@ -2391,62 +2148,6 @@ test("pruneAfterDays 0 disables the sweep entirely", () => {
   }
 });
 
-test("memory_write merge receipt lists claims/facts/tags not carried over", async () => {
-  const { root, workspace, settings } = fixture();
-  try {
-    const { pi, tools } = fakePi();
-    registerMemoryWrite(pi, settings);
-    const signal = toolSignal();
-    const cwd = { cwd: workspace };
-
-    await tools.get("memory_write").execute(
-      "w-src",
-      {
-        path: "events/src.md",
-        kind: "event",
-        description: "Source record",
-        summary: "Carries one keepable claim and one losable claim",
-        tags: ["keep-tag", "lose-tag"],
-        claims: ["keep this claim", "lose this claim"],
-        facts: { "keep.key": 1, "lose.key": 2 },
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-    const merged = await tools.get("memory_write").execute(
-      "w-distill",
-      {
-        path: "state/distill.md",
-        description: "Distilled record",
-        summary: "Only keeps the keepable material",
-        tags: ["keep-tag"],
-        claims: ["Keep THIS claim"],
-        facts: { "keep.key": 1 },
-        supersedes: ["@event.src"],
-      },
-      signal,
-      () => {},
-      cwd,
-    );
-
-    assert.deepEqual(merged.details.superseded, ["event.src"]);
-    assert.equal(merged.details.receipt.length, 1);
-    const receipt = merged.details.receipt[0];
-    assert.equal(receipt.id, "event.src");
-    assert.deepEqual(receipt.missingClaims, ["lose this claim"]);
-    assert.deepEqual(receipt.missingFactKeys, ["lose.key"]);
-    assert.deepEqual(receipt.missingLabels, ["lose-tag"]);
-    assert.match(merged.content[0].text, /Merge receipt - not carried over/);
-    assert.match(merged.content[0].text, /"lose this claim"/);
-    assert.match(merged.content[0].text, /lose\.key/);
-    assert.match(merged.content[0].text, /lose-tag/);
-    assert.ok(!merged.content[0].text.includes('"keep this claim"'));
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test("rewriting a superseded record resets the prune clock", async () => {
   const { root, workspace, settings } = fixture();
   try {
@@ -2467,17 +2168,8 @@ test("rewriting a superseded record resets the prune clock", async () => {
       );
     await tools
       .get("memory_write")
-      .execute(
-        "w2",
-        { path: "events/new.md", kind: "event", description: "New", claims: ["new"], supersedes: ["@event.old"] },
-        signal,
-        () => {},
-        cwd,
-      );
-    const oldPath = findMemoryFileById(memoryDir, "@event.old");
-    const marked = readMemoryFile(oldPath);
-    assert.ok(marked.frontmatter.supersededAt, "marker must stamp supersededAt");
-    assert.match(marked.frontmatter.supersededAt, /^\d{4}-\d{2}-\d{2}T/);
+      .execute("w2", { path: "events/new.md", description: "New", claims: ["new"] }, signal, () => {}, cwd);
+    markSuperseded(memoryDir, "event.old", "event.new");
 
     await tools
       .get("memory_write")
@@ -2632,6 +2324,18 @@ function writeRecord(memoryDir, id, updated, extra = {}, content = `# ${id}`) {
     ...extra,
   });
   return filePath;
+}
+
+// A supersede marker as stored records carry it; memory_write no longer writes one.
+function markSuperseded(memoryDir, id, byId) {
+  const filePath = findMemoryFileById(memoryDir, `@${id}`);
+  const memory = readMemoryFile(filePath);
+  writeMemoryFile(filePath, memory.content, {
+    ...memory.frontmatter,
+    supersededBy: byId,
+    supersededAt: "2026-07-01T00:00:00.000Z",
+  });
+  upsertMemoryCatalog(memoryDir, filePath);
 }
 
 function writeUsage(memoryDir, usage) {

@@ -956,25 +956,6 @@ export function filterSupersededEntries(memoryDir: string, entries: MemoryCatalo
 }
 
 /**
- * Mark a record as superseded by writing supersededBy into its frontmatter, preserving
- * the body and every other frontmatter field. Updates the catalog entry in place.
- */
-export function markRecordSuperseded(memoryDir: string, pathOrId: string, byId: string): { id: string; path: string } {
-  const normalizedBy = normalizeMemoryId(byId);
-  const filePath = resolveMemoryFile(memoryDir, pathOrId);
-  const memory = readMemoryFile(filePath);
-  if (!memory?.frontmatter.id) throw new Error(`Memory record not found: ${pathOrId}`);
-  if (memory.frontmatter.id === normalizedBy) throw new Error(`A record cannot supersede itself: ${pathOrId}`);
-  writeMemoryFile(filePath, memory.content, {
-    ...memory.frontmatter,
-    supersededBy: normalizedBy,
-    supersededAt: getCurrentDate(),
-  });
-  upsertMemoryCatalog(memoryDir, filePath);
-  return { id: memory.frontmatter.id, path: path.relative(memoryDir, filePath) };
-}
-
-/**
  * Remove supersededBy markers pointing at a deleted id so the former superseders are
  * resurrected (natural undo). Returns the ids whose markers were cleared.
  */
