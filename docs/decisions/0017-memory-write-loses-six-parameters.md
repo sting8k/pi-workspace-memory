@@ -21,7 +21,7 @@ Measured on 2903 logged `memory_write` calls since 2026-09-01 and on the real st
 
 1. **`kind`, `concepts`, `tags`, `forceCreate`, `content` and `supersedes` leave the schema and the tool text.** Pi 1.8.0 passes an argument outside the schema through to `execute` (the schema does not forbid extra keys), so an older prompt still works: `kind`, `concepts`, `tags` and `forceCreate` are ignored without a message; `content` is taken as `notes`, and refused only when passed with `notes`; `supersedes` is not applied, and the reply says so and names `memory_delete`.
 2. **The path decides the lifecycle.**
-3. **A similar new state is written, with a note** naming up to three similar records. The dated-ID refusal applies only when nothing is stored at the target, legacy path included, so stored dated states can be overwritten; its message points at `events/` or a name without a date.
+3. **A similar new state is written, with a note** naming up to three similar records. The dated-ID refusal applies only when nothing is stored at the target, legacy path included, so stored dated states can be overwritten; its message points at `events/` or a name without a date. Both checks now use the same test of "nothing stored at the target", so an overwrite at a legacy `state/` path is no longer compared with its own catalog entry and refused as similar to itself.
 4. **A relation does not keep a record from expiring.** Still kept: a record in the injected list and the superseder of a tombstone.
 5. **Notes take short Markdown.** Notes holding the plugin's own facts block markers are refused, however they arrive, because the markers would be parsed as the record's facts. The claim-or-fact warning is quiet when the record has notes; the long-text warning reads the notes this call passed.
 6. **Labels are retired**: not written, shown, searched, or read for the automatic sensitive flag, which now reads the description and the id. The catalog loses the field, and its version goes to 8.
@@ -47,4 +47,4 @@ Tradeoffs:
 
 - A relation can point at a record that expiry removed; it stays in the body as text, as the 94 relations whose target was already gone do.
 - A record found only through a label is no longer found (1 of 158 in the sample).
-- Old and new sessions rebuild each other's catalog (version 7 against 8) each time the other one writes it; the rebuild reads every record file once and rewrites none.
+- Old and new sessions rebuild each other's catalog (version 7 against 8) each time the other one wrote it last: on the real store about 10 ms for the largest project (291 records, warm file cache), 0.3 ms at the median. The rebuild rewrites no record and raises no change notice.
