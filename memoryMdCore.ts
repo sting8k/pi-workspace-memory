@@ -815,7 +815,6 @@ function memoryIdFromRelativePath(memoryDir: string, relPath: string, kind: Memo
 export function resolveMemoryWriteTarget(
   memoryDir: string,
   relPath: string,
-  requestedKind?: MemoryKind,
   existingId?: string,
   existingKind?: MemoryKind,
   requireExistingId = false,
@@ -831,9 +830,6 @@ export function resolveMemoryWriteTarget(
     if (!id || !MEMORY_KEY_PATTERN.test(id)) throw new Error("Record path must be records/<stable-id>.md");
     const kind = inferKindFromId(id);
     if (!kind) throw new Error("Record ID must start with state. or event.");
-    if (requestedKind && requestedKind !== kind) {
-      throw new Error(`kind '${requestedKind}' does not match record lifecycle '${kind}'`);
-    }
     return { filePath: resolvedPath, id, kind };
   }
 
@@ -842,9 +838,6 @@ export function resolveMemoryWriteTarget(
   }
 
   const inferredKind = namespace === "state" ? "state" : "event";
-  if (requestedKind && requestedKind !== inferredKind) {
-    throw new Error(`kind '${requestedKind}' does not match path lifecycle '${inferredKind}'`);
-  }
 
   const id = existingId ?? memoryIdFromRelativePath(memoryDir, normalizedRel, inferredKind);
   if (requireExistingId && !existingId) throw new Error("Existing legacy file has no stable ID");

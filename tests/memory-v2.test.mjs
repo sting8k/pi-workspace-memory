@@ -156,6 +156,19 @@ test("memory_write create returns success with soft quality warnings", async () 
       "Add at least one claim or fact for durable retrieval.",
     ]);
     assert.doesNotMatch(result.content[0].text, /overwritten|── diff ──/);
+
+    // the path decides the lifecycle: a `kind` an older call still passes is ignored, even when it disagrees
+    const mismatched = await tools
+      .get("memory_write")
+      .execute(
+        "write-mismatched-kind",
+        { path: "events/wrong-kind.md", kind: "state", description: "Kind disagrees with the path", claims: ["c"] },
+        signal,
+        () => {},
+        { cwd: workspace },
+      );
+    assert.notEqual(mismatched.details?.error, true);
+    assert.equal(mismatched.details.frontmatter.kind, "event");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -454,7 +467,7 @@ test("new writes use identity-addressed records with inferred metadata", () => {
   const { root, workspace, settings } = fixture();
   try {
     const memoryDir = getMemoryDir(settings, workspace);
-    const target = resolveMemoryWriteTarget(memoryDir, "events/size-report.md", "event");
+    const target = resolveMemoryWriteTarget(memoryDir, "events/size-report.md");
     assert.equal(target.id, "event.size-report");
     assert.equal(path.relative(memoryDir, target.filePath), path.join("records", "event.size-report.md"));
 
@@ -524,7 +537,7 @@ test("labels live in tags: a call passing concepts has them normalized into tags
     assert.equal(normalizeLabel("Café Memory"), "cafe-memory");
 
     // a record written before tags became the one label field: its concepts are searched and shown as tags
-    const legacy = resolveMemoryWriteTarget(memoryDir, "events/legacy-labels.md", "event");
+    const legacy = resolveMemoryWriteTarget(memoryDir, "events/legacy-labels.md");
     writeMemoryFile(legacy.filePath, "", {
       description: "Legacy labels",
       tags: ["stored-tag"],
@@ -553,11 +566,11 @@ test("memory delete removes records and reconciles derived metadata", async () =
     const memoryDir = getMemoryDir(settings, workspace);
     fs.mkdirSync(memoryDir, { recursive: true });
 
-    const keptTarget = resolveMemoryWriteTarget(memoryDir, "events/kept.md", "event");
+    const keptTarget = resolveMemoryWriteTarget(memoryDir, "events/kept.md");
     writeMemoryFile(keptTarget.filePath, "# Kept", { description: "Kept", tags: ["kept-tag"] });
     upsertMemoryCatalog(memoryDir, keptTarget.filePath);
 
-    const deleteTarget = resolveMemoryWriteTarget(memoryDir, "events/delete-me.md", "event");
+    const deleteTarget = resolveMemoryWriteTarget(memoryDir, "events/delete-me.md");
     writeMemoryFile(deleteTarget.filePath, "# Delete me", { description: "Delete me", tags: ["gone-tag"] });
     upsertMemoryCatalog(memoryDir, deleteTarget.filePath);
 
@@ -601,7 +614,7 @@ test("structured memory records read back in full and are searchable", () => {
   const { root, workspace, settings } = fixture();
   try {
     const memoryDir = getMemoryDir(settings, workspace);
-    const target = resolveMemoryWriteTarget(memoryDir, "events/structured-benchmark.md", "event");
+    const target = resolveMemoryWriteTarget(memoryDir, "events/structured-benchmark.md");
     const content = buildStructuredMemoryContent({
       description: "Structured benchmark",
       summary: "V3 optimizes semantic memory reads with compact projections",
@@ -666,7 +679,7 @@ test("memory_search returns stable IDs and a read call for each hit", async () =
   const { root, workspace, settings } = fixture();
   try {
     const memoryDir = getMemoryDir(settings, workspace);
-    const target = resolveMemoryWriteTarget(memoryDir, "events/search-next.md", "event");
+    const target = resolveMemoryWriteTarget(memoryDir, "events/search-next.md");
     writeMemoryFile(target.filePath, "# Search next\n", {
       description: "Search next step",
       summary: "Search results guide agents to compact knowledge reads",

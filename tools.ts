@@ -599,11 +599,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             "Keep this record's line out of the injected list and the change notice. Set automatically when a secret-shaped value is in the description, tags or id; a secret elsewhere only warns.",
         }),
       ),
-      kind: Type.Optional(
-        Type.Union([Type.Literal("state"), Type.Literal("event")], {
-          description: "Optional lifecycle; inferred from logical path or record ID and must match it",
-        }),
-      ),
       lifespan: Type.Optional(
         Type.Union([Type.Literal("standing"), Type.Literal("working")], {
           description:
@@ -636,7 +631,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         notes,
         tags,
         sensitive,
-        kind: requestedKind,
         lifespan,
         forceCreate,
         supersedes,
@@ -646,7 +640,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         description: string;
         tags?: string[];
         sensitive?: boolean;
-        kind?: "state" | "event";
         lifespan?: "standing" | "working";
         forceCreate?: boolean;
         supersedes?: string[];
@@ -673,10 +666,10 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         const legacyPath = resolveMemoryPath(memoryDir, relPath);
         const legacyExists = fs.existsSync(legacyPath);
         const legacyExisting = legacyExists ? readMemoryFile(legacyPath) : null;
+        // The path decides the lifecycle; a `kind` an older call still passes is not read.
         const target = resolveMemoryWriteTarget(
           memoryDir,
           relPath,
-          requestedKind,
           legacyExisting?.frontmatter.id,
           legacyExisting?.frontmatter.kind,
         );
