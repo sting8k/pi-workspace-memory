@@ -2,6 +2,38 @@
 
 Each release's GitHub notes are this file's section whose heading matches the tag. Add the section before tagging.
 
+## v0.9.0 - 2026-12-07
+
+Reload pi after updating. The update rewrites no record file; each project's catalog is rebuilt the first time it is opened.
+
+### Lifecycle
+- A new state must pass `lifespan`: `standing` (a rule, preference or architecture fact; never removed) or `working` (work in flight). States written earlier have none and are treated as standing.
+- Events and working states are deleted once the project has written memory on 8 days since the record was last written or read, and `pruneAfterDays` (default 14) more days have passed. A record in the injected list is kept. Removals go to `.pruned.log`; `pruneAfterDays: 0` turns this off.
+- A working state not written or read for 5 of the project's write-days gives up its reserved slot in the injected list.
+- Reads are tracked per project in `.usage.json`. Tracking starts when this version first opens a project, so nothing expires before that project has 8 more write-days.
+- Superseded records are swept in every project once a day, not only in the open one.
+- The injected list, `memory_read`, list mode and search results show how long ago each record was updated.
+
+### Projects
+- Memory follows its folder when the folder is renamed or moved on the same disk. Two folders with the same name no longer share one memory: the second gets `<slug>-2`. Each project directory records its folder in `.origin.json`.
+
+### `memory_write`
+- An overwrite keeps `summary`, `claims`, `facts`, `relations` and `notes` when the call does not pass them. A field passed empty is removed. `description` is still required.
+- An overwrite replies with a receipt (fields replaced, removed and kept) instead of the diff. The diff stays in the terminal's expanded view.
+- A stored record is at most 8 KB (was 16 KB, checked on input only), and each claim or fact value at most 600 chars. `summary` (300) and `description` (160) keep their limits. The three char limits accept 10% over.
+- Six parameters are removed: `kind`, `concepts`, `tags`, `forceCreate`, `content`, `supersedes`. A call that still passes one is not refused: `content` is stored as `notes`, `supersedes` hides nothing and the reply points to `memory_delete`, and the other four are ignored.
+- Labels are retired. `tags` and `concepts` are not written, shown or searched, and `.concepts.json` is no longer read. A stored record keeps its label lines until its next overwrite. A query that matched a record only through a label no longer finds it.
+- A new state whose ID is similar to an existing one is written, and the reply names the similar records. Before, the write was refused.
+- A dated state ID is refused on create only. A stored one can be overwritten.
+- The summary is stored once, in frontmatter.
+- The sensitive flag is set automatically only for a secret-shaped value in the description or id. Anywhere else the write warns and the record stays listed.
+- Notes that contain the facts-block markers are refused.
+- The cross-session change notice names a record that grew past 8 KB outside the tool.
+
+### Read and search
+- `memory_read` shows claims in the default view. `knowledge` is accepted as an old name for `full`.
+- `memory_search` no longer takes `searchIn`; a query is matched against every field. List mode no longer prints cluster warnings.
+
 ## v0.8.0 - 2026-11-29
 
 - A linked git worktree now uses its main checkout's memory instead of a project named after the worktree folder. Before, records written from a worktree were stranded once the worktree was removed. Submodules keep their own memory. Sessions in a worktree switch to the main project's memory once the extension reloads; records already written under a worktree slug stay there until moved by hand.
