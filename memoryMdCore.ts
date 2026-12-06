@@ -319,7 +319,8 @@ export const MEMORY_FACTS_END = "<!-- /memory:facts -->";
 const MEMORY_KEY_PATTERN = /^[a-z][a-z0-9_.-]*$/;
 const MEMORY_RECORDS_DIR = "records";
 const MEMORY_CATALOG_FILE = ".catalog.json";
-const MEMORY_CATALOG_VERSION = 7;
+// 8: entries no longer carry labels; an older catalog is rebuilt on first open.
+const MEMORY_CATALOG_VERSION = 8;
 
 export interface MemoryCatalogEntry {
   path: string;
@@ -330,7 +331,6 @@ export interface MemoryCatalogEntry {
   claims: string[];
   sensitive?: boolean;
   lifespan?: MemoryLifespan;
-  tags: string[];
   created?: string;
   updated?: string;
   mtimeMs: number;
@@ -365,32 +365,6 @@ function recordIdFromPath(memoryDir: string, filePath: string): string | null {
 
 function catalogPath(memoryDir: string): string {
   return path.join(memoryDir, MEMORY_CATALOG_FILE);
-}
-
-/** One label spelling: lower case, no accents, non-alphanumerics to hyphens. */
-export function normalizeLabel(label: string): string {
-  return label
-    .trim()
-    .normalize("NFKD")
-    .replace(/[ĐÐ]/g, "D")
-    .replace(/[đð]/g, "d")
-    .toLowerCase()
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/['’]/g, "")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-}
-
-/**
- * One label field. New records store labels in `tags` only; `concepts` exists on records written before
- * that and is read together with them, so nothing findable before stops being findable.
- */
-export function foldLabels(tags?: string[], concepts?: string[]): string[] {
-  const labels: string[] = [];
-  for (const label of [...(tags ?? []), ...(concepts ?? [])]) {
-    if (label && !labels.includes(label)) labels.push(label);
-  }
-  return labels;
 }
 
 function isMemoryFactValue(value: unknown): value is MemoryFactValue {
@@ -617,8 +591,7 @@ function memoryFileSize(filePath: string): number {
 }
 
 export function formatMemoryRead(memory: MemoryFile, view: MemoryReadView = "full"): string {
-  const { id, kind, description = "No description", tags, summary, concepts, claims = [] } = memory.frontmatter;
-  const labels = foldLabels(tags, concepts);
+  const { id, kind, description = "No description", summary, claims = [] } = memory.frontmatter;
   const oversize = recordOversize(memoryFileSize(memory.path));
   const lines = [
     `# ${description}`,
@@ -629,7 +602,6 @@ export function formatMemoryRead(memory: MemoryFile, view: MemoryReadView = "ful
     ...(memory.frontmatter.updated
       ? [`Updated: ${memory.frontmatter.updated.slice(0, 10)} (${formatMemoryAge(memory.frontmatter.updated)})`]
       : []),
-    `Tags: ${labels.join(", ") || "none"}`,
   ];
   // summary: enough to decide whether this is the record you want.
   if (view === "summary") {
@@ -695,7 +667,8 @@ function validateFrontmatter(data: ParsedFrontmatter): { valid: boolean; error?:
     return { valid: false, error: "'sensitive' must be a boolean if provided" };
   }
 
-  for (const field of ["tags", "concepts", "claims"] as const) {
+  // tags and concepts are retired: an old record that holds them is read without complaint, whatever they hold.
+  for (const field of ["claims"] as const) {
     const value = frontmatter[field];
     if (value !== undefined && (!Array.isArray(value) || value.some((entry) => typeof entry !== "string"))) {
       return { valid: false, error: `'${field}' must be an array of strings` };
@@ -901,7 +874,6 @@ function catalogEntryFromMemory(memoryDir: string, filePath: string): MemoryCata
     claims: memory.frontmatter.claims ?? [],
     sensitive: memory.frontmatter.sensitive || undefined,
     lifespan: memory.frontmatter.lifespan,
-    tags: foldLabels(memory.frontmatter.tags, memory.frontmatter.concepts),
     created: memory.frontmatter.created,
     updated: memory.frontmatter.updated,
     supersededBy: memory.frontmatter.supersededBy,
@@ -1650,13 +1622,7 @@ export function buildMemoryContext(settings: MemoryMdSettings, cwd: string): str
   let usedChars = 0;
   const budgeted: MemoryCatalogEntry[] = [];
   for (const entry of memories) {
-    const entryChars =
-      entry.path.length +
-      entry.id.length +
-      entry.kind.length +
-      (entry.description?.length ?? 0) +
-      entry.tags.join(",").length +
-      64;
+    const entryChars = entry.path.length + entry.id.length + entry.kind.length + (entry.description?.length ?? 0) + 64;
     if (budgeted.length > 0 && usedChars + entryChars > budgetChars) break;
     budgeted.push(entry);
     usedChars += entryChars;
@@ -1674,7 +1640,6 @@ export function buildMemoryContext(settings: MemoryMdSettings, cwd: string): str
     const age = formatMemoryAge(entry.updated ?? entry.created);
     lines.push(`  Kind: ${entry.kind}${age ? `, updated ${age}` : ""}`);
     lines.push(`  Description: ${entry.description}`);
-    lines.push(`  Tags: ${entry.tags.join(", ") || "none"}`);
     lines.push("");
   }
 

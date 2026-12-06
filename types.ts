@@ -14,8 +14,6 @@ export type MemoryFactInputValue = MemoryFactValue | { [key: string]: MemoryFact
 
 export interface StructuredMemoryFields {
   summary?: string;
-  /** Written before tags became the one label field; read together with tags. */
-  concepts?: string[];
   claims?: string[];
   facts?: Record<string, MemoryFactInputValue>;
   relations?: Record<string, string>;
@@ -27,12 +25,10 @@ export interface MemoryFrontmatter {
   kind?: MemoryKind;
   description: string;
   summary?: string;
-  concepts?: string[];
   claims?: string[];
   sensitive?: boolean;
   /** States only. Absent on records written before lifespans existed: those never settle or expire. */
   lifespan?: MemoryLifespan;
-  tags?: string[];
   created?: string;
   updated?: string;
   supersededBy?: string;

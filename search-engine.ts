@@ -4,12 +4,11 @@
  * Regex support, stopword filtering, multi-term OR matching, line-based snippets.
  */
 
-import { foldLabels } from "./memoryMdCore.js";
 import type { MemoryFile } from "./types.js";
 
 // ── Types ──
 
-export type MatchedField = "content" | "tags" | "description" | "summary" | "claims" | "id" | "kind";
+export type MatchedField = "content" | "description" | "summary" | "claims" | "id" | "kind";
 
 export interface SearchHit {
   path: string;
@@ -175,9 +174,6 @@ const lineSnippet = (text: string, regex: RegExp, contextLines = SEARCH_CONTEXT_
   return truncateSnippet(parts.join("\n"));
 };
 
-// Labels of a record: its tags plus the concepts of records written before tags became the one label field.
-const labelsOf = (memory: MemoryFile) => foldLabels(memory.frontmatter.tags, memory.frontmatter.concepts);
-
 function buildSearchText(memory: MemoryFile): string {
   return [
     memory.frontmatter.id ?? "",
@@ -185,7 +181,6 @@ function buildSearchText(memory: MemoryFile): string {
     memory.frontmatter.description,
     memory.frontmatter.summary ?? "",
     memory.frontmatter.claims?.join("\n") ?? "",
-    labelsOf(memory).join(" "),
     memory.content,
   ].join("\n");
 }
@@ -193,7 +188,6 @@ function buildSearchText(memory: MemoryFile): string {
 function detectMatchedFields(memory: MemoryFile, regex: RegExp): MatchedField[] {
   const fields: MatchedField[] = [];
   if (regex.test(memory.content)) fields.push("content");
-  if (labelsOf(memory).some((label) => regex.test(label))) fields.push("tags");
   if (regex.test(memory.frontmatter.description)) fields.push("description");
   if (memory.frontmatter.summary && regex.test(memory.frontmatter.summary)) fields.push("summary");
   if (memory.frontmatter.claims?.some((claim) => regex.test(claim))) fields.push("claims");
@@ -204,10 +198,8 @@ function detectMatchedFields(memory: MemoryFile, regex: RegExp): MatchedField[] 
 
 function buildSnippet(memory: MemoryFile, regex: RegExp): string {
   const { summary, claims, description, id, kind } = memory.frontmatter;
-  const tags = labelsOf(memory);
   if (summary && regex.test(summary)) return truncateSnippet(summary);
   if (claims?.some((claim) => regex.test(claim))) return truncateSnippet(claims.join("\n"));
-  if (tags.some((tag) => regex.test(tag))) return truncateSnippet(`Tags: ${tags.join(", ")}`);
   if (regex.test(description)) return truncateSnippet(description);
   if (regex.test(memory.content)) return lineSnippet(memory.content, regex);
   if (id && regex.test(id)) return truncateSnippet(`ID: ${id}`);

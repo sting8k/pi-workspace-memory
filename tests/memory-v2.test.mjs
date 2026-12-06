@@ -19,7 +19,6 @@ import {
   MEMORY_FACTS_END,
   MEMORY_FACTS_START,
   memoryFileFromCatalogEntry,
-  normalizeLabel,
   parseMemoryFacts,
   readMemoryFile,
   rebuildMemoryCatalog,
@@ -192,7 +191,7 @@ test("memory_write create returns success with soft quality warnings", async () 
   }
 });
 
-test("the sensitive flag follows the fields it hides: description and tags, not the body", async () => {
+test("the sensitive flag follows the fields it hides: description and id, not the body or old labels", async () => {
   const { root, workspace, settings } = fixture();
   try {
     const { pi, tools } = fakePi();
@@ -222,7 +221,11 @@ test("the sensitive flag follows the fields it hides: description and tags, not 
       claims: ["x"],
     });
     assert.equal(shown.details.frontmatter.sensitive, true);
-    assert.match(shown.content[0].text, /secret-shaped value in the description, tags or id marked this record/);
+    assert.match(shown.content[0].text, /secret-shaped value in the description or id marked this record/);
+
+    // labels are retired and never shown, so a secret in a tag an older call still passes flags nothing
+    const tagged = await write({ path: "events/tagged.md", description: "Tagged", claims: ["x"], tags: [secret] });
+    assert.equal(tagged.details.frontmatter.sensitive, undefined);
     assert.doesNotMatch(buildMemoryContext(settings, workspace), /Deploy key/);
 
     // an overwrite that does not mention the flag keeps it; an explicit false clears it
@@ -526,7 +529,7 @@ test("facts DSL accepts JSON values and stable relations", () => {
   assert.match(validateMemoryContent(invalid).error ?? "", /valid JSON/);
 });
 
-test("labels live in tags: a call passing concepts has them normalized into tags, and old records stay findable", async () => {
+test("labels are retired: not written, not shown, not searched, and dropped from an old record when it is rewritten", async () => {
   const { root, workspace, settings } = fixture();
   try {
     const memoryDir = getMemoryDir(settings, workspace);
@@ -534,45 +537,48 @@ test("labels live in tags: a call passing concepts has them normalized into tags
     registerMemoryWrite(pi, settings);
     registerMemorySearch(pi, settings);
     const signal = new AbortController().signal;
+    const run = (name, params) => tools.get(name).execute(name, params, signal, () => {}, { cwd: workspace });
 
-    const writeResult = await tools.get("memory_write").execute(
-      "write-1",
-      {
-        path: "events/label-tool.md",
-        kind: "event",
-        description: "Label tool test",
-        summary: "Concepts passed by a caller are stored as tags",
-        tags: ["given-tag"],
-        concepts: ["Café Memory", "ID based records", "given-tag"],
-        claims: ["One label field"],
-      },
-      signal,
-      () => {},
-      { cwd: workspace },
+    // a call that still passes tags or concepts is written without them, and without a message
+    const written = await run("memory_write", {
+      path: "events/label-tool.md",
+      description: "Label tool test",
+      tags: ["given-tag"],
+      concepts: ["Café Memory"],
+      claims: ["One field fewer"],
+    });
+    assert.notEqual(written.details?.error, true);
+    assert.doesNotMatch(written.content[0].text, /tag|concept/i);
+    assert.doesNotMatch(
+      fs.readFileSync(path.join(memoryDir, "records", "event.label-tool.md"), "utf-8"),
+      /tags|concepts/,
     );
-    assert.deepEqual(writeResult.details.frontmatter.tags, ["given-tag", "cafe-memory", "id-based-records"]);
-    assert.equal("concepts" in writeResult.details.frontmatter, false);
-    assert.equal(normalizeLabel("Café Memory"), "cafe-memory");
 
-    // a record written before tags became the one label field: its concepts are searched and shown as tags
+    // an old record that holds both is read without complaint, and its labels are not shown or searched
     const legacy = resolveMemoryWriteTarget(memoryDir, "events/legacy-labels.md");
     writeMemoryFile(legacy.filePath, "", {
       description: "Legacy labels",
+      claims: ["kept claim"],
       tags: ["stored-tag"],
       concepts: ["stored-concept"],
     });
+    const legacyBytes = fs.readFileSync(legacy.filePath, "utf-8");
     upsertMemoryCatalog(memoryDir, legacy.filePath);
-    assert.deepEqual(getMemoryCatalog(memoryDir).find((e) => e.id === "event.legacy-labels").tags, [
-      "stored-tag",
-      "stored-concept",
-    ]);
-    assert.match(formatMemoryRead(readMemoryFile(legacy.filePath)), /Tags: stored-tag, stored-concept/);
-
-    for (const query of ["cafe-memory", "stored-concept"]) {
-      const hit = await tools.get("memory_search").execute("s", { query }, signal, () => {}, { cwd: workspace });
-      assert.equal(hit.details.count, 1, query);
-      assert.ok(hit.details.results[0].matchedIn.includes("tags"), query);
+    assert.equal("tags" in getMemoryCatalog(memoryDir).find((e) => e.id === "event.legacy-labels"), false);
+    assert.doesNotMatch(formatMemoryRead(readMemoryFile(legacy.filePath)), /Tags|stored-tag/);
+    assert.doesNotMatch(buildMemoryContext(settings, workspace), /Tags|stored-tag/);
+    for (const query of ["stored-tag", "stored-concept"]) {
+      const hit = await run("memory_search", { query });
+      assert.equal(hit.details.count, 0, query);
     }
+    // reading it rewrote nothing
+    assert.equal(fs.readFileSync(legacy.filePath, "utf-8"), legacyBytes);
+
+    // an overwrite does not carry the stored tags and concepts lines into the new file
+    await run("memory_write", { path: "events/legacy-labels.md", description: "Legacy labels, rewritten" });
+    const rewritten = fs.readFileSync(legacy.filePath, "utf-8");
+    assert.doesNotMatch(rewritten, /tags|concepts|stored-/);
+    assert.match(rewritten, /kept claim/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -647,7 +653,6 @@ test("structured memory records read back in full and are searchable", () => {
       description: "Structured benchmark",
       summary: "V3 optimizes semantic memory reads with compact projections",
       claims: ["Structured records avoid loading prose when facts are enough"],
-      tags: ["memory-v4", "structured", "semantic-projection"],
       created: "2026-07-11",
       updated: "2026-07-11",
     });
@@ -660,7 +665,6 @@ test("structured memory records read back in full and are searchable", () => {
 
     const catalogEntry = getMemoryCatalog(memoryDir).at(0);
     assert.equal(catalogEntry.summary, "V3 optimizes semantic memory reads with compact projections");
-    assert.deepEqual(catalogEntry.tags, ["memory-v4", "structured", "semantic-projection"]);
     assert.equal("content" in catalogEntry, false);
     assert.equal("facts" in catalogEntry, false);
     assert.equal("relations" in catalogEntry, false);
@@ -673,7 +677,6 @@ test("structured memory records read back in full and are searchable", () => {
     const full = formatMemoryRead(memory);
     assert.match(full, /## Summary\nV3 optimizes semantic memory reads with compact projections/);
     assert.match(full, /## Claims\n- Structured records avoid loading prose when facts are enough/);
-    assert.match(full, /Tags: memory-v4, structured, semantic-projection/);
     assert.match(full, /benchmark\.v3\.write_ms = 0\.269/);
     assert.match(full, /Evidence prose/);
     assert.equal(full.match(/V3 optimizes/g).length, 1);
@@ -684,10 +687,10 @@ test("structured memory records read back in full and are searchable", () => {
 
     const hits = searchMemoryFiles({
       files: new Map([[catalogEntry.path, memoryFileFromCatalogEntry(memoryDir, catalogEntry)]]),
-      query: "semantic-projection",
+      query: "write_ms",
     });
     assert.equal(hits[0].path, path.join("records", "event.structured-benchmark.md"));
-    assert.ok(hits[0].matchedIn.includes("tags"));
+    assert.ok(hits[0].matchedIn.includes("content"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -872,7 +875,7 @@ test("context rebuilds old catalogs before filtering sensitive memories", () => 
     const context = buildMemoryContext(settings, workspace);
     assert.match(context, /Public context/);
     assert.doesNotMatch(context, /Secret token path/);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(memoryDir, ".catalog.json"), "utf-8")).version, 7);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(memoryDir, ".catalog.json"), "utf-8")).version, 8);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

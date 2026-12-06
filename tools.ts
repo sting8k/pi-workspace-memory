@@ -13,7 +13,6 @@ import {
   findMemoryBacklinks,
   findMemoryFileById,
   findSimilarStates,
-  foldLabels,
   formatMemoryAge,
   formatMemoryRead,
   getCurrentDate,
@@ -26,7 +25,6 @@ import {
   memoryFileFromCatalogEntry,
   memoryTimestamp,
   missingWorkspaceRoot,
-  normalizeLabel,
   noteMemoryRead,
   parseMemoryFacts,
   readMemoryFile,
@@ -187,7 +185,7 @@ function buildMemoryWriteWarnings(input: {
   }
   if (input.detectedSensitive && input.finalSensitive) {
     warnings.push(
-      "A secret-shaped value in the description, tags or id marked this record sensitive: its line stays out of the injected list and the change notice.",
+      "A secret-shaped value in the description or id marked this record sensitive: its line stays out of the injected list and the change notice.",
     );
   } else if (input.keptSensitive) {
     warnings.push(
@@ -198,7 +196,7 @@ function buildMemoryWriteWarnings(input: {
   }
   if (input.secretFields?.length) {
     warnings.push(
-      `Secret-shaped value in ${input.secretFields.join(", ")}: the record stays listed, since only the description, tags and id are shown without being asked for. Pass sensitive: true to keep its line out of the injected list.`,
+      `Secret-shaped value in ${input.secretFields.join(", ")}: the record stays listed, since only the description and id are shown without being asked for. Pass sensitive: true to keep its line out of the injected list.`,
     );
   }
   return warnings;
@@ -314,16 +312,15 @@ function renderMemoryResult(
   result: { content: Array<{ type: string; text?: string }>; details?: unknown },
   options: { expanded: boolean; isPartial: boolean },
   theme: Theme,
-  defaults?: { description?: string; tags?: string[]; notice?: string; diff?: MemoryOverwriteDiffSummary },
+  defaults?: { description?: string; notice?: string; diff?: MemoryOverwriteDiffSummary },
 ): Text {
   if (options.isPartial) return renderText(theme.fg("warning", "Reading..."));
   const details = result.details as
-    | { error?: boolean; frontmatter?: { description?: string; tags?: string[] }; diff?: MemoryOverwriteDiffSummary }
+    | { error?: boolean; frontmatter?: { description?: string }; diff?: MemoryOverwriteDiffSummary }
     | undefined;
   if (details?.error) return renderText(theme.fg("error", getResultText(result) || "Error"));
 
   const description = defaults?.description || details?.frontmatter?.description || "Memory file";
-  const tags = defaults?.tags || details?.frontmatter?.tags || [];
   const text = getResultText(result);
   const notice = defaults?.notice;
   const diff = defaults?.diff ?? details?.diff;
@@ -332,12 +329,7 @@ function renderMemoryResult(
     : "";
 
   if (!options.expanded) {
-    const summary = [
-      theme.fg("success", description),
-      overwriteStats,
-      theme.fg("muted", `Tags: ${tags.join(", ") || "none"}`),
-      notice ? theme.fg("warning", notice) : "",
-    ]
+    const summary = [theme.fg("success", description), overwriteStats, notice ? theme.fg("warning", notice) : ""]
       .filter(Boolean)
       .join("\n");
     const shownLines = text.split("\n").length + 1 + (diff?.text ? diff.text.split("\n").length + 1 : 0);
@@ -346,7 +338,7 @@ function renderMemoryResult(
 
   return renderText(
     theme.fg("success", description) +
-      `\n${theme.fg("muted", `Tags: ${tags.join(", ") || "none"}`)}${notice ? `\n${theme.fg("warning", notice)}` : ""}\n${renderMemoryOutput(text, diff, theme)}`,
+      `${notice ? `\n${theme.fg("warning", notice)}` : ""}\n${renderMemoryOutput(text, diff, theme)}`,
   );
 }
 
@@ -386,7 +378,7 @@ export function registerMemoryRead(pi: ExtensionAPI, settings: MemoryMdSettings)
     name: "memory_read",
     label: "Memory Read",
     description:
-      "Read a project memory record by stable @id or relative path. full (default) returns everything stored; summary returns only its description, summary and labels.",
+      "Read a project memory record by stable @id or relative path. full (default) returns everything stored; summary returns only its description and summary.",
     parameters: Type.Object({
       path: Type.String({
         description:
@@ -570,7 +562,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           description: `One-sentence semantic summary for compact reads (max ${MAX_SUMMARY_CHARS} chars)`,
         }),
       ),
-      concepts: Type.Optional(Type.Array(Type.String({ description: "Old name of tags; values are added to tags" }))),
       claims: Type.Optional(
         Type.Array(Type.String({ description: `One statement each (max ${MAX_ITEM_CHARS} chars)` })),
       ),
@@ -589,11 +580,10 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         ),
       ),
       notes: Type.Optional(Type.String({ description: "Short prose or Markdown that fits neither claims nor facts" })),
-      tags: Type.Optional(Type.Array(Type.String({ description: "2-5 short keywords" }))),
       sensitive: Type.Optional(
         Type.Boolean({
           description:
-            "Keep this record's line out of the injected list and the change notice. Set automatically when a secret-shaped value is in the description, tags or id; a secret elsewhere only warns.",
+            "Keep this record's line out of the injected list and the change notice. Set automatically when a secret-shaped value is in the description or id; a secret elsewhere only warns.",
         }),
       ),
       lifespan: Type.Optional(
@@ -610,12 +600,10 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         content: oldContent,
         description,
         summary,
-        concepts,
         claims,
         facts,
         relations,
         notes: passedNotes,
-        tags,
         sensitive,
         lifespan,
         supersedes: retiredSupersedes,
@@ -623,7 +611,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         path: string;
         content?: string;
         description: string;
-        tags?: string[];
         sensitive?: boolean;
         lifespan?: "standing" | "working";
         supersedes?: string[];
@@ -653,8 +640,6 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             `notes contain the facts block markers (${MEMORY_FACTS_START}); put key-values in facts instead`,
           );
         }
-        // One label field: a call that still passes concepts has them normalized and added to the tags.
-        const labels = foldLabels(tags, concepts?.map(normalizeLabel).filter(Boolean));
 
         const legacyPath = resolveMemoryPath(memoryDir, relPath);
         const legacyExists = fs.existsSync(legacyPath);
@@ -778,7 +763,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
               });
 
         // A create still needs something beyond the description; an overwrite may carry everything over.
-        if (!stored && !effSummary && !effClaims?.length && !labels.length && !effNotes) {
+        if (!stored && !effSummary && !effClaims?.length && !effNotes) {
           const structured = Object.keys(effFacts ?? {}).length || Object.keys(effRelations ?? {}).length;
           if (!structured) throw new Error("Pass at least one of summary, claims, facts, relations or notes");
         }
@@ -816,10 +801,10 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           );
         }
 
-        // The flag hides the record's description and tags from the injected list and the change notice,
+        // The flag hides the record's description from the injected list and the change notice,
         // and nothing else: memory_read and memory_search ignore it. So only a secret in a field that is
         // shown without being asked for is a reason to flag; elsewhere the write only warns.
-        const detectedSensitive = hasSensitiveMemoryInput({ description, tags: labels, id: target.id });
+        const detectedSensitive = hasSensitiveMemoryInput({ description, id: target.id });
         const secretFields = Object.entries({ summary, claims, facts, relations, notes })
           .filter(([, value]) => hasSensitiveMemoryInput(value))
           .map(([field]) => field);
@@ -829,17 +814,21 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
         const keptSensitive = sensitive === undefined && existing?.frontmatter.sensitive === true;
         const finalSensitive = sensitive === undefined ? detectedSensitive || keptSensitive : sensitive;
         const today = getCurrentDate();
+        // Labels are retired: an overwrite does not carry an old record's tags or concepts into the new file.
+        const {
+          tags: _tags,
+          concepts: _concepts,
+          ...storedFrontmatter
+        } = (existing?.frontmatter ?? {}) as Partial<MemoryFrontmatter & { tags: unknown; concepts: unknown }>;
         const frontmatter: MemoryFrontmatter = {
-          ...existing?.frontmatter,
+          ...storedFrontmatter,
           description,
           summary: effSummary,
           claims: effClaims,
           created: existing?.frontmatter.created ?? today,
           updated: today,
-          ...((tags || concepts) && { tags: labels }),
           ...(lifespan && { lifespan }),
         };
-        delete frontmatter.concepts;
         if (target.kind !== "state") delete frontmatter.lifespan;
         if (finalSensitive) frontmatter.sensitive = true;
         else delete frontmatter.sensitive;
@@ -941,12 +930,11 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
     renderCall: (args, theme) => new Text(buildToolCallText("memory_write", args, theme), 0, 0),
     renderResult: (result, options, theme) => {
       const details = result.details as {
-        frontmatter?: { description?: string; tags?: string[] };
+        frontmatter?: { description?: string };
         diff?: MemoryOverwriteDiffSummary;
       };
       return renderMemoryResult(result, options, theme, {
         description: details?.frontmatter?.description,
-        tags: details?.frontmatter?.tags,
         diff: details?.diff,
       });
     },
