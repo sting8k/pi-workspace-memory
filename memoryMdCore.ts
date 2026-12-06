@@ -1249,7 +1249,9 @@ export interface ExpiredRecordInfo {
  * Delete records nobody uses any more. A record goes only when all of these hold:
  * it is an event or a working state (standing and unclassified states never expire); the project
  * wrote memory on EXPIRE_AFTER_WRITE_DAYS days since its last touch; `pruneAfterDays` calendar days
- * have passed since then; it is not in the injected list; and no live record points at it.
+ * have passed since then; it is not in the injected list; and it is not the superseder of a tombstone.
+ * A relation pointing at it does not keep it: a pointer is not a use, and two unused records that point
+ * at each other would otherwise never go. The relation is left dangling, as any expiry has always allowed.
  */
 export function expireUnusedMemory(
   memoryDir: string,
@@ -1272,22 +1274,9 @@ export function expireUnusedMemory(
   }
   if (candidates.size === 0) return [];
 
-  // Keep whatever a remaining record still leans on: relation targets, and the superseder of a tombstone
-  // (removing it would bring the tombstone back to life).
+  // Keep the superseder of a tombstone: removing it would bring the tombstone back to life.
   for (const entry of catalog) {
     if (entry.supersededBy) candidates.delete(normalizeMemoryId(entry.supersededBy));
-  }
-  for (const entry of live) {
-    if (candidates.size === 0) break;
-    const memory = readMemoryFile(path.join(memoryDir, entry.path));
-    if (!memory?.content.includes("relation.")) continue;
-    try {
-      for (const ref of Object.values(parseMemoryFacts(memory.content).relations)) {
-        candidates.delete(normalizeMemoryId(ref));
-      }
-    } catch {
-      // An unreadable facts block names no targets we can honor.
-    }
   }
 
   const expired: ExpiredRecordInfo[] = [];

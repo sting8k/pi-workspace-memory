@@ -2656,11 +2656,18 @@ test("expiry removes only unused events and working states, after the grace peri
   try {
     const memoryDir = getMemoryDir(settings, workspace);
     const old = "2026-03-01";
-    for (const id of ["event.gone", "event.read", "event.target", "event.shown"]) writeRecord(memoryDir, id, old);
+    for (const id of ["event.gone", "event.read", "event.target", "event.shown", "event.heir"]) {
+      writeRecord(memoryDir, id, old);
+    }
+    // two unused records that point at each other, and a tombstone whose superseder must stay
+    const pointsAt = (id) => `${MEMORY_FACTS_START}\nrelation.related -> @${id}\n${MEMORY_FACTS_END}`;
+    writeRecord(memoryDir, "event.pair-a", old, {}, pointsAt("event.pair-b"));
+    writeRecord(memoryDir, "event.pair-b", old, {}, pointsAt("event.pair-a"));
+    writeRecord(memoryDir, "event.tomb", old, { supersededBy: "event.heir" });
     writeRecord(memoryDir, "state.plan", old, { lifespan: "working" });
     writeRecord(memoryDir, "state.rule", old, { lifespan: "standing" });
     writeRecord(memoryDir, "state.legacy", old);
-    // 8 later write-days; the first of them points at event.target.
+    // 8 later write-days; the first of them points at event.target, which does not keep it.
     for (let day = 1; day <= 8; day++) {
       const body =
         day === 1 ? `${MEMORY_FACTS_START}\nrelation.follows -> @event.target\n${MEMORY_FACTS_END}` : undefined;
@@ -2677,10 +2684,12 @@ test("expiry removes only unused events and working states, after the grace peri
     assert.deepEqual(expireUnusedMemory(memoryDir, 14, injected, Date.parse("2026-04-15")), []);
 
     const expired = expireUnusedMemory(memoryDir, 14, injected, Date.parse("2026-06-01"));
-    assert.deepEqual(expired.map((info) => info.id).sort(), ["event.gone", "state.plan"]);
+    // a relation is not a use: the target of a live record and a pair pointing at each other both go
+    const gone = ["event.gone", "event.pair-a", "event.pair-b", "event.target", "state.plan"];
+    assert.deepEqual(expired.map((info) => info.id).sort(), gone);
     assert.equal(expired[0].unusedSince, "2026-04-08");
-    for (const id of ["event.gone", "state.plan"]) assert.equal(exists(id), false);
-    for (const id of ["event.read", "event.target", "event.shown", "state.rule", "state.legacy", "event.d1"]) {
+    for (const id of gone) assert.equal(exists(id), false);
+    for (const id of ["event.read", "event.shown", "event.heir", "state.rule", "state.legacy", "event.d1"]) {
       assert.equal(exists(id), true, id);
     }
     assert.match(fs.readFileSync(path.join(memoryDir, ".pruned.log"), "utf-8"), /\tevent\.gone\t.*\texpired=unused\t/);
