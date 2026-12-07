@@ -5,6 +5,7 @@ import { keyHint } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "@sinclair/typebox";
 import { stringifyFrontmatter } from "./frontmatter.js";
+import { countChanges, diffHunks, type EditDiff, formatDiffs } from "./line-diff.js";
 import {
   buildStructuredMemoryContent,
   deleteMemoryFile,
@@ -203,73 +204,37 @@ function buildMemoryWriteWarnings(input: {
 }
 
 type MemoryOverwriteDiffSummary = {
-  oldStart: number;
-  newStart: number;
-  oldLines: string[];
-  newLines: string[];
+  hunks: EditDiff[];
   additions: number;
   removals: number;
-  lineRange: string;
+  /** The whole diff; the agent's reply carries it capped by capDiffText. */
   text: string;
 };
 
-function splitMarkdownLines(text: string): string[] {
-  return text.split("\n");
-}
-
-function formatMemoryOverwriteLineRange(
-  diff: Pick<MemoryOverwriteDiffSummary, "oldStart" | "newStart" | "oldLines" | "newLines">,
-): string {
-  const oldEnd = diff.oldStart + Math.max(0, diff.oldLines.length - 1);
-  if (diff.oldLines.length <= 1 && diff.newLines.length <= 1) return `:${diff.oldStart}`;
-  const newEnd = diff.newStart + Math.max(0, diff.newLines.length - 1);
-  return `:${diff.oldStart}-${Math.max(oldEnd, newEnd)}`;
-}
-
-function formatMemoryOverwriteDiff(
-  diff: Pick<MemoryOverwriteDiffSummary, "lineRange" | "oldLines" | "newLines">,
-): string {
-  return [
-    "── diff ──",
-    diff.lineRange,
-    ...diff.oldLines.map((line) => `- ${line}`),
-    ...diff.newLines.map((line) => `+ ${line}`),
-  ].join("\n");
-}
+/** One full record removed plus one full record added; only a record stored over the limit can exceed it. */
+const MAX_DIFF_BYTES = 2 * MAX_RECORD_BYTES;
 
 function buildMemoryOverwriteDiff(beforeRaw: string, afterRaw: string): MemoryOverwriteDiffSummary | undefined {
-  const before = splitMarkdownLines(beforeRaw);
-  const after = splitMarkdownLines(afterRaw);
-  let prefix = 0;
-  while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix++;
+  const hunks = diffHunks(beforeRaw, afterRaw);
+  if (hunks.length === 0) return undefined;
+  return { hunks, ...countChanges(hunks), text: formatDiffs(hunks) };
+}
 
-  let suffix = 0;
-  while (
-    suffix < before.length - prefix &&
-    suffix < after.length - prefix &&
-    before[before.length - 1 - suffix] === after[after.length - 1 - suffix]
-  ) {
-    suffix++;
+/** Cuts at a line boundary and ends with one line saying how many lines were left out. */
+function capDiffText(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf-8") <= maxBytes) return text;
+  const lines = text.split("\n");
+  const cutLine = (left: number) => `... ${left} more diff lines left out`;
+  const reserve = Buffer.byteLength(cutLine(lines.length), "utf-8") + 1;
+  let used = 0;
+  let kept = 0;
+  for (const line of lines) {
+    const size = Buffer.byteLength(line, "utf-8") + 1;
+    if (used + size + reserve > maxBytes) break;
+    used += size;
+    kept++;
   }
-
-  if (prefix === before.length && prefix === after.length) return undefined;
-
-  const diff = {
-    oldStart: prefix + 1,
-    newStart: prefix + 1,
-    oldLines: before.slice(prefix, before.length - suffix),
-    newLines: after.slice(prefix, after.length - suffix),
-  };
-  const lineRange = formatMemoryOverwriteLineRange(diff);
-  const summary = {
-    ...diff,
-    additions: diff.newLines.length,
-    removals: diff.oldLines.length,
-    lineRange,
-    text: "",
-  };
-  summary.text = formatMemoryOverwriteDiff(summary);
-  return summary;
+  return [...lines.slice(0, kept), cutLine(lines.length - kept)].join("\n");
 }
 
 function renderMemoryDiffLine(theme: Theme, line: string): string {
@@ -280,15 +245,16 @@ function renderMemoryDiffLine(theme: Theme, line: string): string {
   return theme.fg("toolOutput", line);
 }
 
-// The agent's text no longer carries the diff, so the person's expanded view appends it from details.
-function renderMemoryOutput(text: string, diff: MemoryOverwriteDiffSummary | undefined, theme: Theme): string {
-  const body = theme.fg("toolOutput", text);
-  if (!diff?.text) return body;
-  const rendered = diff.text
+// The diff is the last part of the agent's text; its lines are coloured from the `── diff ──` header on.
+function renderMemoryOutput(text: string, theme: Theme): string {
+  let inDiff = false;
+  return text
     .split("\n")
-    .map((line) => renderMemoryDiffLine(theme, line))
+    .map((line) => {
+      if (line === "── diff ──") inDiff = true;
+      return inDiff ? renderMemoryDiffLine(theme, line) : theme.fg("toolOutput", line);
+    })
     .join("\n");
-  return `${body}\n\n${rendered}`;
 }
 
 function buildExpandHint(totalLines: number, theme: Theme): string {
@@ -332,13 +298,13 @@ function renderMemoryResult(
     const summary = [theme.fg("success", description), overwriteStats, notice ? theme.fg("warning", notice) : ""]
       .filter(Boolean)
       .join("\n");
-    const shownLines = text.split("\n").length + 1 + (diff?.text ? diff.text.split("\n").length + 1 : 0);
+    const shownLines = text.split("\n").length + 1;
     return renderText(summary + buildExpandHint(shownLines, theme));
   }
 
   return renderText(
     theme.fg("success", description) +
-      `${notice ? `\n${theme.fg("warning", notice)}` : ""}\n${renderMemoryOutput(text, diff, theme)}`,
+      `${notice ? `\n${theme.fg("warning", notice)}` : ""}\n${renderMemoryOutput(text, theme)}`,
   );
 }
 
@@ -893,8 +859,8 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
             `Cleared superseded marker (was superseded by @${clearedSuperseder}); record is current again.`,
           );
         }
-        // The agent gets a receipt of what the write changed, not the diff: the diff was a median 4.5 KB
-        // against 1.9 KB sent, and the person still sees it in the expanded view, drawn from details.
+        // The agent gets a receipt of what the write changed, then the warnings, then a line diff of the
+        // changed lines only (changed lines are a median 1.5 KB; the old one-block diff was 4.3 KB).
         if (beforeRaw !== undefined) {
           responseParts.push(
             formatOverwriteReceipt({
@@ -908,6 +874,7 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           );
         }
         if (writeWarnings) responseParts.push(writeWarnings);
+        if (overwriteDiff) responseParts.push(capDiffText(overwriteDiff.text, MAX_DIFF_BYTES));
         return {
           content: [{ type: "text", text: responseParts.join("\n\n") }],
           details: {

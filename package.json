@@ -36,6 +36,7 @@
     "index.ts",
     "memoryMdCore.ts",
     "frontmatter.ts",
+    "line-diff.ts",
     "tools.ts",
     "search-engine.ts",
     "types.ts",

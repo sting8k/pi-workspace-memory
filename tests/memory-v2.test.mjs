@@ -302,14 +302,14 @@ test("memory_write overwrite diff preserves a terminal-newline change", async ()
     );
 
     assert.equal(result.details.operation, "overwrite");
-    assert.equal(result.details.diff.newLines.at(-1), "");
+    assert.equal(result.details.diff.hunks.at(-1).newLines.at(-1), "");
     assert.match(result.details.diff.text, /\n\+ /);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("an overwrite answers with a receipt, and the person still gets the diff", async () => {
+test("an overwrite answers with a receipt followed by a line diff of the changed lines", async () => {
   const { root, workspace, settings } = fixture();
   try {
     const { pi, tools } = fakePi();
@@ -347,23 +347,29 @@ test("an overwrite answers with a receipt, and the person still gets the diff", 
     const text = result.content[0].text;
     assert.equal(result.details.operation, "overwrite");
     assert.match(text, /^Memory file overwritten: records\/event\.overwrite-diff\.md \(@event\.overwrite-diff\)/);
-    // the agent gets names and counts, no diff and no values
-    assert.doesNotMatch(text, /── diff ──/);
-    assert.doesNotMatch(text, /First summary|second claim/);
+    // the receipt first, then the diff last
     assert.match(text, /replaced summary, claims/);
     assert.match(text, /claims 1 -> 1/);
-    assert.equal(result.details.diff.additions, result.details.diff.newLines.length);
-    assert.equal(result.details.diff.removals, result.details.diff.oldLines.length);
+    assert.ok(text.indexOf("claims 1 -> 1") < text.indexOf("── diff ──"));
+    assert.match(text, /\n\+ summary: "Second summary"$/m);
+    const { hunks, additions, removals } = result.details.diff;
+    const total = (side) => hunks.reduce((n, hunk) => n + hunk[side].length, 0);
+    assert.equal(additions, total("newLines"));
+    assert.equal(removals, total("oldLines"));
 
-    // the person's view keeps the diff, drawn from details, which the model never sees
+    // collapsed shows the counts
     const collapsed = renderToolText(tool.renderResult(result, { expanded: false, isPartial: false }, renderTheme));
-    assert.match(collapsed, new RegExp(`\\[success\\]\\+${result.details.diff.additions}\\[/success\\]`));
-    assert.match(collapsed, new RegExp(`\\[error\\]-${result.details.diff.removals}\\[/error\\]`));
+    assert.match(collapsed, new RegExp(`\\[success\\]\\+${additions}\\[/success\\]`));
+    assert.match(collapsed, new RegExp(`\\[error\\]-${removals}\\[/error\\]`));
     assert.match(collapsed, /overwrite/);
+    assert.doesNotMatch(collapsed, /First summary/);
 
+    // expanded shows each diff line once, coloured
     const expanded = renderToolText(tool.renderResult(result, { expanded: true, isPartial: false }, renderTheme));
-    assert.match(expanded, /\[success\]\+ summary: "Second summary"\[\/success\]/);
-    assert.match(expanded, /\[error\]- summary: "First summary"\[\/error\]/);
+    const once = (line) => expanded.split(line).length - 1;
+    assert.equal(once('[success]+ summary: "Second summary"[/success]'), 1);
+    assert.equal(once('[error]- summary: "First summary"[/error]'), 1);
+    assert.equal(once("Second summary"), 1);
 
     // a create has no receipt
     const created = await tool.execute(
@@ -374,6 +380,64 @@ test("an overwrite answers with a receipt, and the person still gets the diff", 
       { cwd: workspace },
     );
     assert.doesNotMatch(created.content[0].text, /replaced|kept |nothing changed/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an overwrite diff has one hunk per changed place and no unchanged lines between them", async () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const { pi, tools } = fakePi();
+    registerMemoryWrite(pi, settings);
+    const tool = tools.get("memory_write");
+    const signal = new AbortController().signal;
+    const claims = ["first claim", "second claim", "unchanged middle claim", "fourth claim", "last claim"];
+    const call = (id, params) =>
+      tool.execute(id, { path: "events/hunks.md", kind: "event", ...params }, signal, () => {}, { cwd: workspace });
+
+    await call("before", { description: "Old description", claims });
+    const result = await call("after", {
+      description: "New description",
+      claims: [...claims.slice(0, -1), "last claim, changed"],
+    });
+
+    const text = result.content[0].text;
+    // the description and the last claim are far apart: separate hunks (the updated stamp is a third)
+    assert.ok((text.match(/^:\d+(?:-\d+)?$/gm) ?? []).length >= 2);
+    assert.match(text, /^\+ description: "New description"$/m);
+    assert.match(text, /^\+ {3}- "last claim, changed"$/m);
+    assert.doesNotMatch(text, /unchanged middle claim/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an overwrite of a record stored over the size limit gets a capped diff, and details keep it whole", async () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const { pi, tools } = fakePi();
+    registerMemoryWrite(pi, settings);
+    const tool = tools.get("memory_write");
+    const signal = new AbortController().signal;
+    const call = (id, params) =>
+      tool.execute(id, { path: "events/big.md", kind: "event", ...params }, signal, () => {}, { cwd: workspace });
+
+    const created = await call("create", { description: "Big", claims: ["small"] });
+    // stored above the limit, as an older version or a hand edit can leave it
+    const file = created.details.path;
+    const bigClaims = Array.from({ length: 400 }, (_, i) => `  - "claim number ${i} ${"x".repeat(60)}"`);
+    fs.writeFileSync(file, fs.readFileSync(file, "utf-8").replace('  - "small"', bigClaims.join("\n")));
+    assert.ok(fs.statSync(file).size > 2 * 8 * 1024);
+
+    const result = await call("overwrite", { description: "Big", claims: ["small again"] });
+
+    const text = result.content[0].text;
+    const diff = text.slice(text.indexOf("── diff ──"));
+    assert.ok(Buffer.byteLength(diff, "utf-8") <= 2 * 8 * 1024);
+    assert.match(diff, /\n\.\.\. \d+ more diff lines left out$/);
+    assert.ok(result.details.diff.text.length > diff.length);
+    assert.match(result.details.diff.text, /claim number 399/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
