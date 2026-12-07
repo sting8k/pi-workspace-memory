@@ -45,7 +45,7 @@ Releases are tag-driven. Pushing a tag `v*` that matches `package.json` version 
 
 ## Durable Layer
 
-Policy lives in versioned docs (`docs/decisions/`, `docs/GUARDRAILS.md`, `docs/stories/`). The optional local SQLite layer (`harness.db`, gitignored) is managed by the Rust CLI; commands and schema are documented in `scripts/README.md`:
+Policy lives in versioned docs (`docs/GUARDRAILS.md`, `docs/stories/`). Decision records in `docs/decisions/` are local and gitignored. The optional local SQLite layer (`harness.db`, gitignored) is managed by the Rust CLI; commands and schema are documented in `scripts/README.md`:
 
 ```bash
 scripts/bin/harness-cli init

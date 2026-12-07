@@ -84,8 +84,6 @@ relation.follow_up -> @event.next-investigation
 - **Merging:** write the merged record, then `memory_delete` the old ones.
 - **Retired parameters:** `kind`, `concepts`, `tags`, `forceCreate`, `content`, `supersedes`. A call that still passes one is not refused; `CHANGELOG.md` (v0.9.0) says what happens to each.
 
-Rationale and edge cases are in `docs/decisions/0014` to `0017`.
-
 ## Read and search
 
 - `memory_search` matches a query against every field of a record. Without a query it lists records newest first, `limit` (default 50, max 200) per `page`, with a ready-to-copy call for the next page. Superseded records are hidden unless `includeSuperseded: true`.
@@ -104,7 +102,7 @@ Age is counted in the project's own *write-days*: days on which that project wro
 | Standing state | never removed |
 | Superseded record | deleted `pruneAfterDays` after it was marked |
 
-A read is a `memory_read` or a search hit. Tracking starts when this version first opens a project, so nothing expires before 8 further write-days. Removals are logged in `.pruned.log`, and `pruneAfterDays: 0` turns all of it off. Details are in `docs/decisions/0011` and `0017`.
+A read is a `memory_read` or a search hit. Tracking starts when this version first opens a project, so nothing expires before 8 further write-days. Removals are logged in `.pruned.log`, and `pruneAfterDays: 0` turns all of it off.
 
 ## Which folder owns which memory
 
@@ -114,7 +112,7 @@ The workspace root is the nearest folder with a `.git`, or the current folder wh
 2. A directory whose recorded folder is gone, and which carries this folder's inode and creation time, follows the rename or move (same disk). It is renamed to the new slug when that name is free.
 3. Otherwise the first of `<slug>`, `<slug>-2`, `<slug>-3`… that is unused, or whose recorded folder is gone.
 
-So a renamed folder keeps its memory, two folders with the same name get separate memories, and a copy (`cp -R`, a second clone) starts empty. To hand memory over by hand, move `projects/<slug>/` to the new slug and delete its `.origin.json`. Edge cases are in `docs/decisions/0013-memory-follows-its-folder.md`.
+So a renamed folder keeps its memory, two folders with the same name get separate memories, and a copy (`cp -R`, a second clone) starts empty. To hand memory over by hand, move `projects/<slug>/` to the new slug and delete its `.origin.json`.
 
 ## Configuration
 

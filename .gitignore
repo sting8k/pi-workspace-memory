@@ -6,6 +6,9 @@ dist/
 .pi
 test-search-compare.ts
 
+# Decision records stay on the maintainer's machine
+docs/decisions/
+
 # Harness durable layer
 harness.db
 harness.db-wal
