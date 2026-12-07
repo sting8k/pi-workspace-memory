@@ -78,7 +78,7 @@ relation.follow_up -> @event.next-investigation
 
 - **Size:** a stored record is at most 8 KB. The char limits accept 10% over; beyond that the write is rejected and the message names each item. Records already on disk stay readable.
 - **Lifespan:** `standing` holds until someone changes it (rules, architecture). `working` holds while the work is in flight (progress, plan). A state stored without one counts as standing.
-- **Overwrite:** a field not passed is kept, a field passed empty is removed, and a field passed with a value replaces the whole field. `description` is always required. The reply is a receipt of what was replaced, removed and kept.
+- **Overwrite:** a field not passed is kept, a field passed empty is removed, and a field passed with a value replaces the whole field. `description` is always required. The reply is a receipt of what was replaced, removed and kept, then a line diff of the changed lines.
 - **Sensitive:** set automatically only for a secret-shaped value in the description or id (gitleaks-style rules; a word like "password" alone does not count). Elsewhere the write warns. An explicit `true` or `false` wins. `memory_read` and `memory_search` still return the record.
 - **State IDs:** a new state with an ID similar to a live one is written, and the reply names the similar records. A new state with a date in its ID is refused; write it under `events/`.
 - **Merging:** write the merged record, then `memory_delete` the old ones.

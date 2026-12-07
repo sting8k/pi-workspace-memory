@@ -19,7 +19,7 @@ Reload pi after updating. The update rewrites no record file; each project's cat
 
 ### `memory_write`
 - An overwrite keeps `summary`, `claims`, `facts`, `relations` and `notes` when the call does not pass them. A field passed empty is removed. `description` is still required.
-- An overwrite replies with a receipt (fields replaced, removed and kept) instead of the diff. The diff stays in the terminal's expanded view.
+- An overwrite replies with a receipt (fields replaced, removed and kept), then a line diff of the changed lines only: one hunk per changed place, no unchanged lines. A reply's diff is capped at 16 KB.
 - A stored record is at most 8 KB (was 16 KB, checked on input only), and each claim or fact value at most 600 chars. `summary` (300) and `description` (160) keep their limits. The three char limits accept 10% over.
 - Six parameters are removed: `kind`, `concepts`, `tags`, `forceCreate`, `content`, `supersedes`. A call that still passes one is not refused: `content` is stored as `notes`, `supersedes` hides nothing and the reply points to `memory_delete`, and the other four are ignored.
 - Labels are retired. `tags` and `concepts` are not written, shown or searched, and `.concepts.json` is no longer read. A stored record keeps its label lines until its next overwrite. A query that matched a record only through a label no longer finds it.
