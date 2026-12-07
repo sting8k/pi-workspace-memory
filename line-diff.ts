@@ -2,6 +2,8 @@
  * Line diff of two texts as changed-line hunks, no context lines.
  * Ported from pi-utilities `src/edit/diff.ts` at b1a9aac (`lineOps`, `lcsOps`, `diffHunks`,
  * `countChanges`, `formatDiffs`); copied, since this plugin has no runtime dependencies.
+ * One departure: `formatDiffs` drops only the blank separator after the last hunk. The source
+ * calls `trimEnd()`, which also eats the space of a final `+ ` or `- ` line for a blank line.
  */
 
 export type EditDiff = {
@@ -27,7 +29,8 @@ export function formatDiffs(diffs: EditDiff[], title = "diff"): string {
     chunks.push("");
   }
 
-  return chunks.join("\n").trimEnd();
+  chunks.pop(); // the blank separator after the last hunk
+  return chunks.join("\n");
 }
 
 type LineOp = { type: "same"; line: string } | { type: "del"; line: string } | { type: "add"; line: string };

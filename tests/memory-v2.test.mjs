@@ -303,7 +303,8 @@ test("memory_write overwrite diff preserves a terminal-newline change", async ()
 
     assert.equal(result.details.operation, "overwrite");
     assert.equal(result.details.diff.hunks.at(-1).newLines.at(-1), "");
-    assert.match(result.details.diff.text, /\n\+ /);
+    // the added blank line keeps its whole `+ ` prefix, so it is read and coloured as an added line
+    assert.ok(result.details.diff.text.endsWith("\n+ "));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
