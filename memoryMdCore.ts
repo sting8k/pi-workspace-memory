@@ -450,7 +450,7 @@ function assertUniqueMemoryFactKey(seen: Map<string, string>, key: string, sourc
   seen.set(key, source);
 }
 
-function normalizeStructuredFacts(facts: Record<string, unknown> = {}): Record<string, MemoryFactValue> {
+export function normalizeStructuredFacts(facts: Record<string, unknown> = {}): Record<string, MemoryFactValue> {
   const normalized: Record<string, MemoryFactValue> = {};
   const seen = new Map<string, string>();
 
@@ -487,7 +487,7 @@ function normalizeRelationKey(key: string): string {
   return normalized.startsWith("relation.") ? normalized : `relation.${normalized}`;
 }
 
-function normalizeStructuredRelations(relations: Record<string, string> = {}): Record<string, string> {
+export function normalizeStructuredRelations(relations: Record<string, string> = {}): Record<string, string> {
   const normalized: Record<string, string> = {};
   const seen = new Map<string, string>();
 

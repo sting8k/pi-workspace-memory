@@ -26,6 +26,8 @@ import {
   memoryFileFromCatalogEntry,
   memoryTimestamp,
   missingWorkspaceRoot,
+  normalizeStructuredFacts,
+  normalizeStructuredRelations,
   noteMemoryRead,
   parseMemoryFacts,
   readMemoryFile,
@@ -698,9 +700,14 @@ export function registerMemoryWrite(pi: ExtensionAPI, settings: MemoryMdSettings
           storedValue: Record<string, unknown> | undefined,
           next: Record<string, unknown> | undefined,
         ) => Object.keys(storedValue ?? {}).filter((key) => !(next && key in next));
+        // Stored keys are in written form (`relation.builds_on`, fact keys lower-cased and flattened), so a
+        // passed field is compared in that form; compared as passed, a key sent again read as gone.
         const removedKeys = {
-          facts: goneKeys(stored?.facts, effFacts),
-          relations: goneKeys(stored?.relations, effRelations),
+          facts: goneKeys(stored?.facts, facts && effFacts ? normalizeStructuredFacts(effFacts) : effFacts),
+          relations: goneKeys(
+            stored?.relations,
+            relations && effRelations ? normalizeStructuredRelations(effRelations) : effRelations,
+          ),
         };
         const claimsBefore = stored ? (existing?.frontmatter.claims?.length ?? 0) : undefined;
 

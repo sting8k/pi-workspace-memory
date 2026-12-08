@@ -386,6 +386,50 @@ test("an overwrite answers with a receipt followed by a line diff of the changed
   }
 });
 
+test("the receipt lists a fact or relation key as gone only when the written record no longer has it", async () => {
+  const { root, workspace, settings } = fixture();
+  try {
+    const { pi, tools } = fakePi();
+    registerMemoryWrite(pi, settings);
+    const tool = tools.get("memory_write");
+    const signal = new AbortController().signal;
+    const write = (id, args) => tool.execute(id, args, signal, () => {}, { cwd: workspace });
+
+    await write("base", { path: "events/base.md", description: "Base", claims: ["c"] });
+    await write("other", { path: "events/other.md", description: "Other", claims: ["c"] });
+    await write("create", {
+      path: "state/keys.md",
+      description: "Keys",
+      lifespan: "working",
+      facts: { PR: 7, build: { sha: "aaa" }, old: "x" },
+      relations: { builds_on: "@event.base" },
+    });
+
+    // the same keys passed again, in the form the agent writes them: only the fact left out is gone
+    const same = await write("same", {
+      path: "state/keys.md",
+      description: "Keys",
+      facts: { PR: 8, build: { sha: "bbb" } },
+      relations: { builds_on: "@event.base" },
+    });
+    const sameText = same.content[0].text;
+    assert.match(sameText, /facts keys gone: old(;|\n|$)/);
+    assert.doesNotMatch(sameText, /relations keys gone/);
+
+    // a relation replaced by another name is gone
+    const swapped = await write("swapped", {
+      path: "state/keys.md",
+      description: "Keys",
+      relations: { related: "@event.other" },
+    });
+    const swappedText = swapped.content[0].text;
+    assert.match(swappedText, /relations keys gone: relation\.builds_on(;|\n|$)/);
+    assert.doesNotMatch(swappedText, /facts keys gone/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("an overwrite diff has one hunk per changed place and no unchanged lines between them", async () => {
   const { root, workspace, settings } = fixture();
   try {
