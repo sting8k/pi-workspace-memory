@@ -2,7 +2,7 @@
 
 Each release's GitHub notes are this file's section whose heading matches the tag. Add the section before tagging.
 
-## v0.9.0 - 2026-12-07
+## v0.9.0 - 2026-12-10
 
 Reload pi after updating. The update rewrites no record file; each project's catalog is rebuilt the first time it is opened.
 
